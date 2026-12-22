@@ -1,0 +1,6 @@
+{
+  "name": "OpenClothSim",
+  "rootNamespace": "OpenClothSim",
+  "references": ["OpenClothSim.Core"],
+  "autoReferenced": true
+}

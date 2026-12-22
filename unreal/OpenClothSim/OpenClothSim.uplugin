@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "Open Cloth Sim",
+	"Description": "Cloth for the garments of skinned characters: skirts, robes, capes and coats that hang, swing, and stay off the body and the hands.",
+	"Category": "Physics",
+	"CreatedBy": "The Open Cloth Sim contributors",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Modules": [
+		{ "Name": "OpenClothSim", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "OpenClothSimTests", "Type": "Editor", "LoadingPhase": "Default" }
+	],
+	"Plugins": [
+		{ "Name": "ProceduralMeshComponent", "Enabled": true }
+	]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "com.openclothsim.cloth",
+  "version": "0.1.0",
+  "displayName": "Open Cloth Sim",
+  "description": "Cloth for the garments of skinned characters: skirts, robes, capes and coats that hang, swing, and stay off the body and the hands.",
+  "unity": "2022.3",
+  "license": "Apache-2.0",
+  "keywords": ["cloth", "simulation", "xpbd", "character", "garment"],
+  "dependencies": {}
+}
