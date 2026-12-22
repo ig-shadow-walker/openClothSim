@@ -13,5 +13,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "test", "demo", "../conformance/*.ts"]
+  "include": ["src", "test", "demo", "../conformance/*.ts", "../benchmark/*.ts"]
 }

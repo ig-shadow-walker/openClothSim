@@ -12,6 +12,9 @@ conformance/csharp/bin/
 conformance/csharp/obj/
 conformance/cpp/build/
 
+# benchmark: made by `npm run benchmark:scene`
+benchmark/scene.bytes
+
 # Unreal
 unreal/**/Binaries/
 unreal/**/Intermediate/

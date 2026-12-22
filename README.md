@@ -89,11 +89,27 @@ Copy `unreal/OpenClothSim` to your project's `Plugins` folder, then add an **Ope
 - **Solver.** Extended position-based dynamics at 240 steps a second. Neighbours keep their distance, pairs two apart resist folding, and nothing hangs further from what holds it than the cloth between allows.
 - **Layers.** A cape can be worn over a dress: it is kept off what the dress holds to the body.
 - **Fabric.** Stiffness, bending, damping, friction and gravity are yours to set.
-- **Speed.** The robe above, at the full 640 handles, takes about 6 ms a frame at 60 frames a second with three.js on an Apple M4 Pro. It runs on the processor, on the main thread.
+- **Speed.** It runs on the processor, on the main thread. [Benchmarks](#performance) are below.
 
 ### One core, three languages
 
 The simulation is one engine-free core, written the same way in TypeScript (`threejs/src/core`), C# (`unity/Runtime/Core`) and C++17 (`unreal/OpenClothSim/Source/OpenClothSim/Public/Core`, headers only). Each engine's component around it is thin. [`conformance/`](conformance/README.md) records the TypeScript core and checks that the other two give the same result.
+
+## Performance
+
+Time per frame for one dress on a moving character, at 60 frames a second. Lower is better.
+
+| Handles | three.js (Chrome) | Unity (IL2CPP) | Unity (Mono) |
+| ---: | ---: | ---: | ---: |
+| 160 | 1.2 ms | 0.9 ms | 2.1 ms |
+| 320 | 1.9 ms | 1.3 ms | 3.1 ms |
+| **640** (default limit) | **3.3 ms** | **2.2 ms** | **5.3 ms** |
+
+At 60 frames a second a whole frame has 16.7 ms. Set the limit with `maxHandles` (three.js) or **Max Handles** (Unity): fewer is faster, with coarser folds.
+
+*Medians over 1,200 frames of walking, high knees, hands on the dress and spinning, on an Apple M4 Pro with Chrome 159 and built players from Unity 6000.6. The dress has 15,840 points and the body 21 hulls. The time covers the whole cloth step, but not drawing on the graphics card. A garment over more of the body costs more: the witch's robe above, with 40 hulls, takes about 6 ms in three.js.*
+
+[`benchmark/`](benchmark/README.md) has the benchmark and how to run it yourself.
 
 ## Limits
 
