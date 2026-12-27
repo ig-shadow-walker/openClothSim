@@ -106,7 +106,8 @@ public sealed class ClothBenchmark : MonoBehaviour
         var dress = Skinned("Dress");
         var counts = Ints();
         int motions = counts[0], frames = counts[1], rate = counts[2];
-        var handles = Ints();
+        // Two numbers a round: the most handles, and how the dress meets the skin.
+        var rounds = Ints();
         var poses = Floats();
         var size = 3 + bones.Length * 4;
 
@@ -126,15 +127,17 @@ public sealed class ClothBenchmark : MonoBehaviour
         cloth.garments.Add(new OpenCloth.GarmentSettings { renderer = dress, hold = HoldRegion.Top | HoldRegion.Chest | HoldRegion.Waist });
         cloth.useGround = true;
         var text = new StringBuilder($"{SystemInfo.processorType}, Unity {Application.unityVersion}, {(IsIl2Cpp ? "IL2CPP" : "Mono")}, {SystemInfo.graphicsDeviceType}\n");
-        text.AppendLine("handles  points  solids  median ms  95% under ms  check");
+        text.AppendLine("handles   skin  points  solids  median ms  95% under ms  check");
         var watch = new Stopwatch();
-        // The first round is thrown away: the code is still being compiled.
-        for (var round = -1; round < handles.Length; round++)
+        // The first round is thrown away: the code is still being compiled, and it has every part of it.
+        for (var round = -1; round < rounds.Length / 2; round++)
         {
+            var from = round < 0 ? 2 : round;
             root.SetActive(false);
             for (var b = 0; b < bones.Length; b++) bones[b].localRotation = Quaternion.identity;
             bones[0].localPosition = Vector(places, 0);
-            cloth.maxHandles = handles[round < 0 ? handles.Length - 1 : round];
+            cloth.maxHandles = rounds[from * 2];
+            cloth.skin = (OpenCloth.SkinContact)rounds[from * 2 + 1];
             root.SetActive(true);
             var garment = cloth.Cloths[0].Garment;
             var times = new double[motions * frames];
@@ -153,7 +156,7 @@ public sealed class ClothBenchmark : MonoBehaviour
             }
             if (round < 0) continue;
             Array.Sort(times);
-            text.AppendLine(FormattableString.Invariant($"{garment.Rig.Count,7}  {garment.Position.Length / 3,6}  {garment.Solids.Count,6}  {times[times.Length / 2],9:0.00}  {times[(int)(times.Length * 0.95)],12:0.00}  {garment.Position.Sum(v => (double)v):0.0}"));
+            text.AppendLine(FormattableString.Invariant($"{garment.Rig.Count,7}  {cloth.skin.ToString().ToLowerInvariant(),5}  {garment.Position.Length / 3,6}  {garment.Solids.Count,6}  {times[times.Length / 2],9:0.00}  {times[(int)(times.Length * 0.95)],12:0.00}  {garment.Position.Sum(v => (double)v):0.0}"));
         }
         return text.ToString();
     }

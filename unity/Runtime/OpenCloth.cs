@@ -20,6 +20,14 @@ namespace OpenClothSim
         /// <summary>Where a garment's painted freedom is kept: 0 is held to the body, 1 is not painted.</summary>
         public enum FreedomSource { None, VertexColorRed, VertexColorAlpha, Uv4X }
 
+        /// <summary>
+        /// How the cloth meets the body's real skin, besides its solids. <c>Full</c>: cloth stays off the skin as it is bent now,
+        /// and under what lies over it (a belt, a cape), and what is drawn is looked at once more against both. <c>Light</c>: the
+        /// same with fewer points, for phones. <c>Off</c>: only the solids: the fastest, and skin can show where a joint bends out
+        /// of its solid.
+        /// </summary>
+        public enum SkinContact { Full, Light, Off }
+
         [Serializable]
         public sealed class GarmentSettings
         {
@@ -67,6 +75,8 @@ namespace OpenClothSim
         public float ground;
         [Tooltip("Keep hands outside the cloth.")]
         public bool hands = true;
+        [Tooltip("How the cloth meets the body's real skin, besides its solids. Light is for phones; Off is the fastest, and skin can show where a joint bends.")]
+        public SkinContact skin = SkinContact.Full;
         [Min(0.005f), Tooltip("How far apart the simulated handles are, in metres.")]
         public float spacing = 0.036f;
         [Range(16, 2000), Tooltip("The most handles a garment has.")]
@@ -136,7 +146,7 @@ namespace OpenClothSim
             var bodies = (given.Count > 0 ? given : GetComponentsInChildren<SkinnedMeshRenderer>().Where(renderer => !notBody.Contains(renderer))).Where(IsUsable).ToList();
 
             /* THE BODY'S SOLIDS, in their own bones' space: the same whatever space a garment was bound in. */
-            var solids = new List<(Transform bone, Solid solid)>();
+            var solids = new List<(Transform bone, Solid solid, bool skin)>();
             if (bodies.Count > 0)
             {
                 var set = new BoneSet();
@@ -145,23 +155,29 @@ namespace OpenClothSim
                 LinkParents(set, objects);
                 var world = new float[objects.Count * 16];
                 ReadWorld(objects, world);
-                foreach (var entry in Body.Solids(set, skin, metre / Garment.UnitOf(set, skin, world), Hold.UpOf(set, world))) solids.Add((objects[entry.Bone], entry.Solid));
+                foreach (var entry in Body.Solids(set, skin, metre / Garment.UnitOf(set, skin, world), Hold.UpOf(set, world))) solids.Add((objects[entry.Bone], entry.Solid, entry.Skin));
             }
 
-            /* THE GARMENTS, those worn underneath first: one over another is kept off what the lower one holds. */
-            var under = new HashSet<SkinnedMeshRenderer>(wanted.SelectMany(garment => garment.over));
+            /* THE GARMENTS, those worn underneath first: one over another meets the lower one where it was just drawn. */
             var made = new Dictionary<SkinnedMeshRenderer, Garment>();
-            foreach (var garment in wanted.OrderBy(garment => under.Contains(garment.renderer) ? 0 : 1))
+            foreach (var garment in wanted.OrderBy(garment => LayerOf(garment, wanted, new List<GarmentSettings>())))
             {
                 var source = garment.renderer;
                 var set = new BoneSet();
                 var objects = new List<Transform>();
                 var skin = ReadSkin(set, objects, source, out var normals, true);
                 // The body's bones too: a skirt is often skinned to the hips alone, and the legs still push it.
-                foreach (var renderer in bodies) ReadSkin(set, objects, renderer, out _, false);
+                var isMet = this.skin != SkinContact.Off;
+                var met = bodies.Select(renderer => ReadWorn(set, objects, renderer, null, isMet)).ToList();
+                var beneath = new List<WornMesh>();
                 var worn = new List<Worn>();
                 foreach (var renderer in garment.over.Where(renderer => renderer != null && renderer != source && IsUsable(renderer)))
-                    worn.Add(new Worn { Skin = ReadSkin(set, objects, renderer, out _, false), Use = made.TryGetValue(renderer, out var lower) ? lower?.HeldPoints() : null });
+                {
+                    made.TryGetValue(renderer, out var lower);
+                    var mesh = ReadWorn(set, objects, renderer, lower?.Drawn, isMet);
+                    beneath.Add(mesh);
+                    worn.Add(new Worn { Skin = mesh.Skin, Use = lower?.HeldPoints() });
+                }
                 LinkParents(set, objects);
                 var world = new float[objects.Count * 16];
                 ReadWorld(objects, world);
@@ -170,18 +186,38 @@ namespace OpenClothSim
                 foreach (var pin in garment.pinned)
                     if (pin >= 0 && pin < held.Length) held[pin] = 1;
                 var known = new List<BoneSolid>();
-                foreach (var (bone, solid) in solids)
-                    if (set.IndexOf(bone) >= 0) known.Add(new BoneSolid(set.IndexOf(bone), solid));
+                foreach (var (bone, solid, isSkin) in solids)
+                    if (set.IndexOf(bone) >= 0) known.Add(new BoneSolid(set.IndexOf(bone), solid, isSkin));
                 foreach (var extra in extraColliders) AddCollider(set, extra, known);
                 var cloth = Garment.Create(new GarmentInput
                 {
                     Bones = set, World = world, Skin = skin, Normals = normals, Held = held, Freedom = ReadFreedom(source.sharedMesh, garment.painted),
                     Solids = Body.SolidsOver(set, known, worn), Fabric = garment.fabric, Metre = metre, G = gravity, Spacing = spacing, Most = maxHandles, Hands = hands,
+                    Triangles = source.sharedMesh.triangles, Contact = isMet ? new Contact { Body = met, Beneath = beneath, Light = this.skin == SkinContact.Light } : null,
                 });
                 made[source] = cloth;
                 if (cloth != null) _running.Add(Draw(source, cloth, objects.ToArray(), world));
             }
             ResetCloth();
+        }
+
+        /// <summary>How many of the garments that are cloth lie under this one, one over the other.</summary>
+        static int LayerOf(GarmentSettings garment, List<GarmentSettings> wanted, List<GarmentSettings> past)
+        {
+            if (past.Contains(garment)) return 0;
+            past.Add(garment);
+            var most = 0;
+            foreach (var other in wanted)
+                if (other != garment && garment.over.Contains(other.renderer)) most = Mathf.Max(most, LayerOf(other, wanted, past) + 1);
+            past.Remove(garment);
+            return most;
+        }
+
+        /// <summary>A mesh the cloth meets. Its normals and triangles are read only when its skin is met.</summary>
+        static WornMesh ReadWorn(BoneSet set, List<Transform> objects, SkinnedMeshRenderer renderer, DrawnCloth drawn, bool isMet)
+        {
+            var skin = ReadSkin(set, objects, renderer, out var normals, isMet);
+            return new WornMesh { Skin = skin, Normals = normals, Triangles = isMet ? renderer.sharedMesh.triangles : null, Drawn = drawn };
         }
 
         /// <summary>The mesh that is drawn: the garment's own triangles and materials, its points written each frame.</summary>

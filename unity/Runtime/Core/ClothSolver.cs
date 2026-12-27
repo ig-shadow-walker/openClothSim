@@ -20,13 +20,23 @@ namespace OpenClothSim.Core
         public double MaxDistance;
     }
 
+    /// <summary>What a cloth stays on the outside of (the one with the last word last), and which of its solids stand for that skin.</summary>
+    public sealed class ClothSurfaces
+    {
+        public IReadOnlyList<SurfaceTies> Ties;
+        /// <summary>1 for each solid made from the skin.</summary>
+        public byte[] Solids;
+    }
+
     /// <summary>
     /// THE CLOTH'S MOTION: extended position-based dynamics on a garment's handles. The same code as
     /// <c>threejs/src/core/solver.ts</c>; keep the two the same (<c>conformance/</c> checks that they are). Several small steps
     /// a frame: STRETCH (neighbours keep their length, may buckle closer), BEND (pairs two apart, softly), TETHER (never further
     /// from the handle that holds it than the cloth between), ANCHOR (never further from where the bones carry it than a reach
-    /// that grows down the cloth), HANDS (<see cref="ClothArms"/>), and SOLIDS LAST: out of the body by the side it came in by,
-    /// the handles and the middle of every three joined ones (a lifted knee would come out between them).
+    /// that grows down the cloth), HANDS (<see cref="ClothArms"/>), SOLIDS: out of the body by the side it came in by, the handles
+    /// and the middle of every three joined ones (a lifted knee would come out between them), and THE REAL SKIN after them
+    /// (<see cref="Surface"/>): each handle knows which skin it lies over and stays on the outside of it, as it is bent now, and
+    /// on the inside of what lies over the garment. Where a handle has skin under it, the solids are only a backstop.
     /// Plain arrays, no allocation while it runs.
     /// </summary>
     public sealed class ClothSolver
@@ -52,6 +62,25 @@ namespace OpenClothSim.Core
         const double ArmPush = 0.01;
         /// <summary>A hand may press cloth this far (metres) into a solid: a solid is a convex hull, fuller than the body in its hollows.</summary>
         const double ArmGive = 0.02;
+        /// <summary>
+        /// How far off the real skin cloth stays (metres), less where it was made nearer, and no less than the second. Closer than
+        /// off a solid: skin has no hollows a hull would bridge.
+        /// </summary>
+        const double SkinClear = 0.008;
+        const double SkinLeast = 0.002;
+        /// <summary>The most the skin moves cloth that is under it in one small step (metres).</summary>
+        const double SkinPush = 0.02;
+        /// <summary>Skin whose nearest place is this many spacings aside of a handle is under it all the same; from there to the second, less and less.</summary>
+        const double SkinAside = 1.5;
+        const double SkinBeside = 4;
+        /// <summary>The same for what lies over the garment: cloth beside a belt stands out past it, as it should.</summary>
+        const double OverAside = 0.8;
+        const double OverBeside = 2;
+        /// <summary>
+        /// How far into a solid (metres) cloth over known skin may be. Without that much between them, the solid and the skin push
+        /// by turns and slow cloth trembles.
+        /// </summary>
+        const double SolidSpare = 0.008;
         const double Jump = 0.75;
         const int TurnPasses = 3;
 
@@ -59,6 +88,8 @@ namespace OpenClothSim.Core
         public readonly float[] At;
         /// <summary>How each handle has turned from where the body carries it: a quaternion each (x, y, z, w).</summary>
         public readonly float[] Turn;
+        /// <summary>1 for each handle a hand pressed in the last step.</summary>
+        public readonly byte[] Pressed;
 
         readonly ClothRig _rig;
         readonly ClothFeel _feel;
@@ -98,8 +129,22 @@ namespace OpenClothSim.Core
         readonly float[] _armsBefore, _armsStep;
         readonly int[] _underArms;
 
+        /// <summary>The cloth over one surface: how near each handle may come, the skin under it, and how much it is under it, not beside it (0 to 1; negative before the first look).</summary>
+        sealed class Hug
+        {
+            public SurfaceTies Ties;
+            public float[] Least, Planes, Over;
+        }
+
+        readonly List<Hug> _hugs = new List<Hug>();
+        readonly byte[] _ofSkin;
+        /// <summary>1 for a handle some skin is known under, and for a triangle with such a corner: cloth may be a little inside the solids that stand for that skin.</summary>
+        readonly byte[] _onSkin, _middleOnSkin;
+        readonly float[] _old = new float[Surface.Plane];
+
         /// <param name="arms">The arms (<see cref="ClothArms"/>), for a garment they are kept out of; null for none.</param>
-        public ClothSolver(ClothRig rig, ClothFeel feel, IReadOnlyList<Solid> shapes, double unit, float[] freedom = null, ClothUnderArms arms = null)
+        /// <param name="surfaces">The skin it stays on the outside of; null for the solids alone.</param>
+        public ClothSolver(ClothRig rig, ClothFeel feel, IReadOnlyList<Solid> shapes, double unit, float[] freedom = null, ClothUnderArms arms = null, ClothSurfaces surfaces = null)
         {
             _rig = rig;
             _feel = feel;
@@ -117,6 +162,7 @@ namespace OpenClothSim.Core
             _baseNow = new float[_count * 3];
             _baseStepBefore = new float[_count * 3];
             _touched = new byte[_count];
+            Pressed = new byte[_count];
             _moved = new float[_count];
             _held = rig.Held;
 
@@ -206,6 +252,30 @@ namespace OpenClothSim.Core
                 for (var n = 0; n < _count; n++)
                     if (arms.Under[n] == 1 && _held[n] == 0) under.Add(n);
             _underArms = under.ToArray();
+
+            /* THE SKIN. */
+            _onSkin = new byte[_count];
+            _middleOnSkin = new byte[_triCount];
+            _ofSkin = new byte[_solidCount];
+            if (surfaces == null || surfaces.Ties.Count == 0) return;
+            Array.Copy(surfaces.Solids, _ofSkin, _solidCount);
+            foreach (var ties in surfaces.Ties)
+            {
+                var hug = new Hug { Ties = ties, Least = new float[_count * SurfaceTies.Each], Planes = new float[_count * SurfaceTies.Each * Surface.Plane], Over = new float[_count * SurfaceTies.Each] };
+                var most = SkinClear * _metre / unit;
+                var few = SkinLeast * _metre / unit;
+                for (var o = 0; o < hug.Least.Length; o++)
+                {
+                    hug.Least[o] = (float)Math.Max(few - ties.Rise[o], Math.Min(most, ties.Off[o]));
+                    hug.Over[o] = -1;
+                }
+                _hugs.Add(hug);
+            }
+            var skin = _hugs[_hugs.Count - 1].Ties;
+            for (var n = 0; n < _count; n++)
+                if (skin.Made[n * SurfaceTies.Each] >= 0) _onSkin[n] = 1;
+            for (var t = 0; t < _triCount; t++)
+                if (_onSkin[_triangles[t * 3]] != 0 || _onSkin[_triangles[t * 3 + 1]] != 0 || _onSkin[_triangles[t * 3 + 2]] != 0) _middleOnSkin[t] = 1;
         }
 
         /// <summary>How many handles move (not held).</summary>
@@ -315,7 +385,8 @@ namespace OpenClothSim.Core
             for (var r = _roundStart[n]; r < _roundStart[n + 1]; r++) FindMiddle(_round[r]);
         }
 
-        void PushOutOfSolids(float[] solids, float[] before, double ground, bool middles)
+        /// <summary><paramref name="first"/>: the first time in a small step, or at a reset. Handles over known skin are asked only then.</summary>
+        void PushOutOfSolids(float[] solids, float[] before, double ground, bool first, bool middles)
         {
             if (middles)
             {
@@ -348,9 +419,13 @@ namespace OpenClothSim.Core
                 var ball = (shape.Radius + clear) * s;
                 var inv = 1 / (s * s);
                 var ofArm = _arms != null && _arms.Solids[c] == 1;
+                var ofSkin = _ofSkin[c] == 1;
+                var spare = SolidSpare * _metre / s;
                 for (var n = 0; n < _count; n++)
                 {
                     if (_held[n] != 0 || (ofArm && _arms.Under[n] != 0)) continue;
+                    var spared = ofSkin && _onSkin[n] == 1;
+                    if (spared && !first) continue;
                     double px = at[n * 3], py = at[n * 3 + 1], pz = at[n * 3 + 2];
                     var dx = px - _solidScene[c * 4];
                     var dy = py - _solidScene[c * 4 + 1];
@@ -380,7 +455,7 @@ namespace OpenClothSim.Core
                     var lz = (solids[m + 8] * ox + solids[m + 9] * oy + solids[m + 10] * oz) * inv;
                     var value = OutsideOf(shape, lx, ly, lz, out var nearestSide);
                     // A handle made inside the solid may stay as deep as it was made.
-                    var least = Math.Min(clear, _madeOutside[c * _count + n] - clear);
+                    var least = Math.Min(clear, _madeOutside[c * _count + n] - clear) - (spared ? spare : 0);
                     var face = -1;
                     if (came)
                     {
@@ -434,7 +509,7 @@ namespace OpenClothSim.Core
                     var ly = (solids[m + 4] * ox + solids[m + 5] * oy + solids[m + 6] * oz) * inv;
                     var lz = (solids[m + 8] * ox + solids[m + 9] * oy + solids[m + 10] * oz) * inv;
                     var own = c * _triCount + t;
-                    var least = Math.Min(clear, _middleMadeOutside[own] - clear);
+                    var least = Math.Min(clear, _middleMadeOutside[own] - clear) - (ofSkin && _middleOnSkin[t] == 1 ? spare : 0);
                     var last = _middleSide[own];
                     if (lx * _directions[last * 3] + ly * _directions[last * 3 + 1] + lz * _directions[last * 3 + 2] - reach[last] >= least) continue;
                     var value = OutsideOf(shape, lx, ly, lz, out var nearestSide);
@@ -548,6 +623,123 @@ namespace OpenClothSim.Core
                     at[i + 1] = (float)(at[i + 1] - dy * back);
                     at[i + 2] = (float)(at[i + 2] - dz * back);
                     _touched[_underArms[u]] = 1;
+                    Pressed[_underArms[u]] = 1;
+                }
+            }
+        }
+
+        /// <summary>
+        /// THE SKIN under every handle (<see cref="Surface"/>), <paramref name="t"/> of the way through the frame, as a plane that
+        /// moves with it: looked up once or twice a frame, and in the small steps between only the plane is asked.
+        /// <paramref name="since"/>: how much of a frame ago it was last looked for; negative: never. What is found is met half way
+        /// from what was known: a handle at the edge between two folds would be over one and the other by turns, and tremble.
+        /// </summary>
+        void FindSkin(double t, int most, double since)
+        {
+            var at = At;
+            var old = _old;
+            for (var g = 0; g < _hugs.Count; g++)
+            {
+                var ties = _hugs[g].Ties;
+                var least = _hugs[g].Least;
+                var planes = _hugs[g].Planes;
+                var over = _hugs[g].Over;
+                var isSkin = g == _hugs.Count - 1;
+                var wide = ties.Surface.Spacing * _scale;
+                var all = isSkin ? SkinAside : OverAside;
+                var none = isSkin ? SkinBeside : OverBeside;
+                for (var o = 0; o < over.Length; o++)
+                {
+                    if (ties.Now[o] < 0) continue;
+                    var p = o * Surface.Plane;
+                    var i = o / SurfaceTies.Each * 3;
+                    double x = at[i], y = at[i + 1], z = at[i + 2];
+                    var known = since >= 0 && over[o] >= 0;
+                    if (known)
+                    {
+                        for (var c = 0; c < 6; c++) old[c] = (float)(planes[p + c] + planes[p + c + 6] * since);
+                    }
+                    ties.Now[o] = ties.Surface.Under(ties.Now[o], ties.Limb[o], least[o] * _scale, _scale, x, y, z, t, most, planes, p);
+                    var dx = x - planes[p];
+                    var dy = y - planes[p + 1];
+                    var dz = z - planes[p + 2];
+                    double nx = planes[p + 3], ny = planes[p + 4], nz = planes[p + 5];
+                    var high = dx * nx + dy * ny + dz * nz;
+                    var aside = Math.Sqrt(Math.Max(0, dx * dx + dy * dy + dz * dz - high * high)) / wide;
+                    var share = Math.Min(1, Math.Max(0, (none - aside) / (none - all)));
+                    over[o] = (float)(known ? (over[o] + share) / 2 : share);
+                    high -= planes[p + 12];
+                    if (known)
+                    {
+                        var size = Math.Sqrt((double)old[3] * old[3] + (double)old[4] * old[4] + (double)old[5] * old[5]);
+                        if (size == 0) size = 1;
+                        var ox = old[3] / size;
+                        var oy = old[4] / size;
+                        var oz = old[5] / size;
+                        var was = (x - old[0]) * ox + (y - old[1]) * oy + (z - old[2]) * oz;
+                        if (nx * ox + ny * oy + nz * oz > 0.5 && Math.Abs(was - high) < SkinPush * _metre)
+                        {
+                            nx += ox;
+                            ny += oy;
+                            nz += oz;
+                            var both = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                            nx /= both;
+                            ny /= both;
+                            nz /= both;
+                            high = (high + was) / 2;
+                        }
+                    }
+                    // The plane by that way out and that height, as it was at the start of the frame.
+                    planes[p] = (float)(x - nx * high - planes[p + 6] * t);
+                    planes[p + 1] = (float)(y - ny * high - planes[p + 7] * t);
+                    planes[p + 2] = (float)(z - nz * high - planes[p + 8] * t);
+                    planes[p + 3] = (float)(nx - planes[p + 9] * t);
+                    planes[p + 4] = (float)(ny - planes[p + 10] * t);
+                    planes[p + 5] = (float)(nz - planes[p + 11] * t);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Puts every handle that is under its skin back outside it, <paramref name="t"/> of the way through the frame,
+        /// <paramref name="part"/> of which is this small step. The skin stops what comes at it and carries what it runs into, and
+        /// no more: a push that gave the cloth speed of its own would have it trembling over skin it should lie on.
+        /// </summary>
+        void KeepOffSkin(double t, double part, double most)
+        {
+            var at = At;
+            for (var g = 0; g < _hugs.Count; g++)
+            {
+                var least = _hugs[g].Least;
+                var planes = _hugs[g].Planes;
+                var over = _hugs[g].Over;
+                for (var o = 0; o < over.Length; o++)
+                {
+                    var n = o / SurfaceTies.Each;
+                    if (over[o] <= 0 || _held[n] != 0) continue;
+                    var i = n * 3;
+                    var p = o * Surface.Plane;
+                    var dx = (double)at[i] - planes[p] - planes[p + 6] * t;
+                    var dy = (double)at[i + 1] - planes[p + 1] - planes[p + 7] * t;
+                    var dz = (double)at[i + 2] - planes[p + 2] - planes[p + 8] * t;
+                    var nx = planes[p + 3] + planes[p + 9] * t;
+                    var ny = planes[p + 4] + planes[p + 10] * t;
+                    var nz = planes[p + 5] + planes[p + 11] * t;
+                    var size = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                    if (size < 1e-6) continue;
+                    var need = least[o] * _scale - (dx * nx + dy * ny + dz * nz) / size;
+                    if (need <= 0) continue;
+                    var push = over[o] * Math.Min(need, most) / size;
+                    // How fast it came at the skin over this step, over what the skin did itself.
+                    var into = -(((double)at[i] - _prev[i] - planes[p + 6] * part) * nx + ((double)at[i + 1] - _prev[i + 1] - planes[p + 7] * part) * ny + ((double)at[i + 2] - _prev[i + 2] - planes[p + 8] * part) * nz) / (size * size);
+                    var quiet = push - Math.Min(push, Math.Max(0, into));
+                    at[i] = (float)(at[i] + nx * push);
+                    at[i + 1] = (float)(at[i + 1] + ny * push);
+                    at[i + 2] = (float)(at[i + 2] + nz * push);
+                    _prev[i] = (float)(_prev[i] + nx * quiet);
+                    _prev[i + 1] = (float)(_prev[i + 1] + ny * quiet);
+                    _prev[i + 2] = (float)(_prev[i + 2] + nz * quiet);
+                    _touched[n] = 1;
                 }
             }
         }
@@ -579,8 +771,8 @@ namespace OpenClothSim.Core
             at[ib + 2] = (float)(at[ib + 2] - wb * k * dz);
         }
 
-        /// <summary>One small step, the body moving from <paramref name="fromBase"/> to <paramref name="toBase"/> over it.</summary>
-        void Substep(double h, float[] fromBase, float[] toBase, float[] solidsFrom, float[] solids, double ground)
+        /// <summary>One small step, the body moving from <paramref name="fromBase"/> to <paramref name="toBase"/> over it, to <paramref name="t"/> of the frame; <paramref name="part"/> of the frame is this step.</summary>
+        void Substep(double h, float[] fromBase, float[] toBase, float[] solidsFrom, float[] solids, double ground, double t, double part)
         {
             var at = At;
             var h2 = h * h;
@@ -614,7 +806,8 @@ namespace OpenClothSim.Core
             }
 
             // SOLIDS first too: the cloth's own limits then work from outside the body.
-            PushOutOfSolids(solids, solidsFrom, ground, false);
+            PushOutOfSolids(solids, solidsFrom, ground, true, false);
+            KeepOffSkin(t, part, SkinPush * _metre);
 
             for (var e = 0; e < _edgeCount; e++) Pair(_rig.Edges[e * 2], _rig.Edges[e * 2 + 1], _edgeRest[e] * _scale, _stretchAlpha, true, h2);
             for (var k = 0; k < _bendRest.Length; k++) Pair(_bends[k * 2], _bends[k * 2 + 1], _bendRest[k] * _scale, _bendAlpha, false, h2);
@@ -644,10 +837,11 @@ namespace OpenClothSim.Core
                 if (!double.IsInfinity(reach) && !double.IsNaN(reach)) ClampWithin(at, i, toBase[i], toBase[i + 1], toBase[i + 2], reach);
             }
 
-            // THE ARMS, then the SOLIDS: cloth pressed by a hand stops at the skin, give or take a hull's hollows.
+            // THE ARMS, then the SOLIDS and the SKIN, then the arms again a little: cloth pressed by a hand stops at the skin.
             Array.Clear(_touched, 0, _touched.Length);
             if (_probes > 0) KeepUnderArms(ArmPush * _metre);
-            PushOutOfSolids(solids, solidsFrom, ground, true);
+            PushOutOfSolids(solids, solidsFrom, ground, false, true);
+            KeepOffSkin(t, part, SkinPush * _metre);
             if (_probes > 0) KeepUnderArms(ArmGive * _metre);
 
             for (var n = 0; n < _count; n++)
@@ -766,6 +960,7 @@ namespace OpenClothSim.Core
                 Turn[n * 4 + 2] = 0;
                 Turn[n * 4 + 3] = 1;
             }
+            Array.Clear(Pressed, 0, _count);
             var withArms = armsNow != null && _probes > 0;
             if (withArms)
             {
@@ -773,13 +968,17 @@ namespace OpenClothSim.Core
                 Array.Copy(armsNow, _armsStep, _armsStep.Length);
                 KeepUnderArms(double.PositiveInfinity);
             }
-            PushOutOfSolids(solids, null, ground, true);
-            if (withArms)
+            PushOutOfSolids(solids, null, ground, true, true);
+            // Over the skin it was made over, wherever that is in this pose.
+            foreach (var hug in _hugs) Array.Copy(hug.Ties.Made, hug.Ties.Now, hug.Ties.Made.Length);
+            for (var pass = 0; pass < 3 && _hugs.Count > 0; pass++)
             {
-                KeepUnderArms(ArmGive * _metre);
-                // Where it is put is where it starts: no speed from being put there.
-                Array.Copy(At, _prev, _count * 3);
+                FindSkin(1, 24, -1);
+                KeepOffSkin(1, 0, double.PositiveInfinity);
             }
+            if (withArms) KeepUnderArms(ArmGive * _metre);
+            // Where it is put is where it starts: no speed from being put there.
+            if (_hugs.Count > 0 || withArms) Array.Copy(At, _prev, _count * 3);
             _started = true;
         }
 
@@ -787,7 +986,7 @@ namespace OpenClothSim.Core
         /// Advances the cloth <paramref name="dt"/> seconds to a new pose. <paramref name="baseNow"/>: where the bones carry each
         /// handle now; <paramref name="solids"/>: each solid's own-space-to-scene matrix now (16 numbers each, column-major);
         /// <paramref name="ground"/>: how high the ground is (−∞ for none); <paramref name="armsNow"/>: the arms' probes now
-        /// (<see cref="ClothArms.Read"/>), null where the cloth was made without them.
+        /// (<see cref="ClothArms.Read"/>), null where the cloth was made without them. The surfaces it is tied to are posed before it.
         /// </summary>
         public void Advance(double dt, float[] baseNow, float[] solids, double ground, float[] armsNow = null)
         {
@@ -809,6 +1008,8 @@ namespace OpenClothSim.Core
             var span = Math.Min(dt, LongestFrame);
             var steps = Math.Min(StepsMost, Math.Max(1, (int)Math.Ceiling(span / Step - 1e-6)));
             var h = span / steps;
+            Array.Clear(Pressed, 0, _count);
+            foreach (var hug in _hugs) hug.Ties.Seek(At, baseNow, _baseBefore, _scale);
             for (var k = 1; k <= steps; k++)
             {
                 var t = (double)k / steps;
@@ -819,7 +1020,9 @@ namespace OpenClothSim.Core
                 for (var i = 0; i < _solidCount * 16; i++) _solidsStep[i] = (float)(_solidsBefore[i] + (solids[i] - (double)_solidsBefore[i]) * t);
                 if (armsNow != null)
                     for (var i = 0; i < _armsStep.Length; i++) _armsStep[i] = (float)(_armsBefore[i] + (armsNow[i] - (double)_armsBefore[i]) * t);
-                Substep(h, _baseStepBefore, _baseNow, _solidsStepBefore, _solidsStep, ground);
+                // The skin under each handle: at the start of the frame, and again half way through a long one.
+                if (_hugs.Count > 0 && (k == 1 || (steps >= 6 && k == (steps >> 1) + 1))) FindSkin((double)(k - 1) / steps, 8, k == 1 ? 1 : (double)(k - 1) / steps);
+                Substep(h, _baseStepBefore, _baseNow, _solidsStepBefore, _solidsStep, ground, t, 1.0 / steps);
             }
             Array.Copy(baseNow, _baseBefore, _count * 3);
             Array.Copy(solids, _solidsBefore, _solidCount * 16);

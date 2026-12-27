@@ -21,6 +21,8 @@ Or choose **Install package from disk** and pick `package.json` in this folder.
 
 Everything else that is skinned under the root is taken as the body; fill in **Body** to choose. A garment worn over another lists the lower one under **Over**. **Extra Colliders** takes capsules, spheres and boxes that sit under a bone. A collider the garment already overlaps in its bind pose does not push it out from there.
 
+**Skin** sets how the cloth meets the body's real skin: **Full**, **Light** (fewer points, for phones) or **Off** (only the hulls: the fastest). A belt, a pouch or a cape that is part of the body is found by itself, and the garment is kept under it.
+
 **Painted cloth.** Choose the vertex color channel or UV4 that keeps each point's freedom: 0 is held to the body, and exactly 1 means not painted, so **Hold** decides.
 
 From a script:

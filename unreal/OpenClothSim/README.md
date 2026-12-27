@@ -18,6 +18,8 @@ Copy this folder to your project's `Plugins/OpenClothSim`, open the project, and
 
 Everything else that is skinned on the actor is taken as the body; fill in **Body** to choose. A garment worn over another lists the lower one under **Over**. **Extra Capsules** are colliders of your own, in a bone's space; one the garment already overlaps in its bind pose does not push it out from there.
 
+**Skin Contact** sets how the cloth meets the body's real skin: **Full**, **Light** (fewer points) or **Off** (only the hulls: the fastest). A belt, a pouch or a cape that is part of the body is found by itself, and the garment is kept under it.
+
 **In a packaged game**, turn on **Allow CPU Access** in the first LOD's settings of every skeletal mesh involved. The log says so when a mesh cannot be read.
 
 **Painted cloth.** Choose the vertex color channel that keeps each point's freedom: 0 is held to the body, and full (255) means not painted, so **Hold** decides.

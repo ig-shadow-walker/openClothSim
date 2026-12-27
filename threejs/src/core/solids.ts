@@ -11,8 +11,8 @@ export type Solid = {
   radius: number
 }
 
-/** A solid and the bone it moves with. */
-export type BoneSolid = { bone: number; solid: Solid }
+/** A solid and the bone it moves with. `skin`: whether it was made from the body's skin, which cloth then meets itself (`surface.ts`). */
+export type BoneSolid = { bone: number; solid: Solid; skin?: boolean }
 
 /** Flat sides each solid is cut with. */
 export const SIDES = 64

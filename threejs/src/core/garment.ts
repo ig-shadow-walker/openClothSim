@@ -1,12 +1,15 @@
 import { findArms, isLowerArm, PROBE, readArms, underArms, type Arms } from './arms.ts'
 import { carriersOf, type BoneSet } from './bones.ts'
 import { toBone, type Skin } from './body.ts'
-import { createSmoothDraw, type SmoothDraw } from './draw.ts'
+import { contactOf, type WornMesh } from './contact.ts'
+import { Cover, COVER_FULL, COVER_LIGHT } from './cover.ts'
+import { carryInto, createSmoothDraw, type SmoothDraw } from './draw.ts'
 import { FREEDOM_HELD, handleFreedom } from './hold.ts'
 import { multiply, rotationOf, scaleOf, type Numbers } from './matrix.ts'
 import { buildClothRig, CARRIED, NEAR, type ClothRig } from './rig.ts'
 import { createClothSim, type ClothSim } from './solver.ts'
 import type { BoneSolid } from './solids.ts'
+import type { DrawnCloth, SurfaceTies } from './surface.ts'
 
 /** A cloth's fabric. Each is 0 to 1 except gravity and maxDistance. */
 export type Fabric = {
@@ -48,6 +51,19 @@ export type GarmentInput = {
   most?: number
   /** Whether hands stay outside the cloth. */
   hands?: boolean
+  /** The garment's triangles, three point numbers each; null when every three points are one. */
+  index?: ArrayLike<number> | null
+  /** The skin the cloth meets, besides the solids (`contact.ts`). Null for the solids alone. */
+  contact?: Contact | null
+}
+
+export type Contact = {
+  /** The body's meshes, what lies over the garment (a belt, a cape) among them. */
+  body: ReadonlyArray<WornMesh>
+  /** The garments it is worn over. */
+  beneath?: ReadonlyArray<WornMesh>
+  /** Fewer points of the skin, for a phone. */
+  light?: boolean
 }
 
 /**
@@ -66,12 +82,21 @@ export class Garment {
   /** Each solid's matrix, and each probe, this frame. */
   readonly solidsNow: Float32Array
   readonly probesNow: Float32Array
+  /** The skin its handles are tied to: what lies over it first, what it lies on last. Empty without contact. */
+  readonly ties: SurfaceTies[]
+  /** Where it was last drawn, in the scene: what a garment worn over it meets. */
+  readonly drawn: DrawnCloth
   private readonly bones: BoneSet
   private readonly skin: Skin
   private readonly normals: Float32Array | null
   private readonly smooth: SmoothDraw | null
+  private readonly cover: Cover | null
+  /** Seconds stepped since it was last drawn. */
+  private waited = 0
   private readonly metre: number
   private readonly used: number[]
+  /** The bones that only the skin it meets is moved by. */
+  private readonly worn: number[]
   private readonly skinMatrix: Float32Array
   private readonly boneTurn: Float32Array
   private readonly base: Float32Array
@@ -108,10 +133,13 @@ export class Garment {
       .sort((a, b) => a.size - b.size)
       .map(({ entry }) => entry)
 
-    const arms = input.hands === false ? null : findArms(bones, metre / unit)
+    const found = findArms(bones, metre / unit)
+    const arms = input.hands === false ? null : found
     const under = arms ? underArms(rig, bones, arms) : null
     this.arms = under ? arms : null
     this.probesNow = new Float32Array((this.arms?.count ?? 0) * PROBE)
+    const { contact, index = null } = input
+    this.ties = contact ? contactOf(rig, bones, { skin, normals, index }, contact.body, contact.beneath ?? [], found, under !== null, metre / unit, contact.light ?? false) : []
     this.sim = createClothSim(
       rig,
       { ...fabric, metre, g: input.g ?? 9.81, maxDistance: fabric.maxDistance * metre },
@@ -119,6 +147,7 @@ export class Garment {
       unit,
       handleFreedom(rig.count, rig.own, input.freedom ?? null),
       arms && under ? { under, solids: Uint8Array.from(this.solids, ({ bone }) => (isLowerArm(arms, bone) ? 1 : 0)), count: arms.count } : null,
+      this.ties.length > 0 ? { ties: this.ties, solids: Uint8Array.from(this.solids, (entry) => (entry.skin ? 1 : 0)) } : null,
     )
     const places = new Float32Array(rig.count * 3)
     this.solids.forEach(({ bone }, c) => {
@@ -129,6 +158,9 @@ export class Garment {
     const used = new Set<number>()
     for (let k = 0; k < rig.shares.length; k += 1) if (rig.shares[k] > 0) used.add(rig.bones[k])
     this.used = [...used]
+    const worn = new Set<number>()
+    for (const { surface } of this.ties) for (const b of surface.bones) if (!used.has(b)) worn.add(b)
+    this.worn = [...worn]
     this.skinMatrix = new Float32Array(bones.count * 16)
     this.boneTurn = new Float32Array(bones.count * 4)
     this.base = new Float32Array(rig.count * 3)
@@ -138,17 +170,23 @@ export class Garment {
     this.smooth = createSmoothDraw(rig, skin.points, normals)
     this.position = this.smooth?.position ?? new Float32Array(skin.points.length)
     this.normal = this.smooth ? this.smooth.normal : normals ? new Float32Array(normals.length) : null
+    this.drawn = this.smooth ? { at: this.smooth.scene, normal: this.smooth.sceneNormal } : { at: new Float32Array(skin.points.length), normal: normals ? new Float32Array(normals.length) : null }
+    this.cover = this.ties.length > 0 ? new Cover(rig, skin.points, index, this.ties, metre / unit, this.sim.pressed, contact?.light ? COVER_LIGHT : COVER_FULL) : null
   }
 
   /** Advances the cloth `dt` seconds to the pose `world` (each bone's matrix in the scene). `ground`: its height, if there is one. */
   step(dt: number, world: Float32Array, ground?: number): void {
     this.carry(world)
+    for (const { surface } of this.ties) surface.pose(this.skinMatrix, false)
+    this.waited += dt
     this.sim.step(dt, this.base, this.solidsNow, ground, this.arms ? this.probesNow : undefined)
   }
 
   /** Puts the cloth on the body, hanging and still: after a teleport or a cut to another clip. */
   reset(world: Float32Array, ground?: number): void {
     this.carry(world)
+    for (const { surface } of this.ties) surface.pose(this.skinMatrix, true)
+    this.cover?.forget()
     this.sim.reset(this.base, this.solidsNow, ground, this.arms ? this.probesNow : undefined)
   }
 
@@ -161,6 +199,7 @@ export class Garment {
       const scale = rotationOf(e, b * 16, boneTurn, b * 4)
       if (u === 0) this.unit = scale || 1
     })
+    for (const b of this.worn) multiply(world, b * 16, bones.inverses, b * 16, e, b * 16)
     if (this.arms) readArms(this.arms, world, this.metre, this.unit, this.probesNow)
     for (let n = 0; n < rig.count; n += 1) {
       const rx = rig.rest[n * 3]
@@ -235,27 +274,29 @@ export class Garment {
       out[o + 14] = sim.at[n * 3 + 2] - (out[o + 2] * rx + out[o + 6] * ry + out[o + 10] * rz)
       out[o + 15] = 1
     }
-    if (this.smooth) this.smooth.update(sim.at, out, into)
-    else this.drawByHandles(into)
+    const { cover, waited } = this
+    const settle = cover ? (scene: Float32Array) => cover.settle(scene, s, waited) : null
+    this.waited = 0
+    if (this.smooth) this.smooth.update(sim.at, out, into, settle)
+    else {
+      this.drawByHandles()
+      settle?.(this.drawn.at)
+      carryInto(into, this.drawn.at, this.drawn.normal, this.position, this.normal)
+    }
   }
 
   /** A garment with no triangle in its net (a strap, a cord): each point follows its handles. */
-  private drawByHandles(into: Numbers): void {
-    const { rig, handles, position, normal, normals } = this
+  private drawByHandles(): void {
+    const { rig, handles: all, normals } = this
+    const { at: position, normal } = this.drawn
     const p = this.skin.points
     const m = new Float32Array(16)
-    const all = new Float32Array(rig.count * 16)
-    for (let n = 0; n < rig.count; n += 1) multiply(into, 0, handles, n * 16, all, n * 16)
     for (let i = 0; i < p.length / 3; i += 1) {
       m.fill(0)
       for (let k = i * NEAR; k < i * NEAR + NEAR; k += 1) for (let c = 0; c < 16; c += 1) m[c] += rig.weights[k] * all[rig.near[k] * 16 + c]
       for (let r = 0; r < 3; r += 1) {
         position[i * 3 + r] = m[r] * p[i * 3] + m[4 + r] * p[i * 3 + 1] + m[8 + r] * p[i * 3 + 2] + m[12 + r]
         if (normal && normals) normal[i * 3 + r] = m[r] * normals[i * 3] + m[4 + r] * normals[i * 3 + 1] + m[8 + r] * normals[i * 3 + 2]
-      }
-      if (normal) {
-        const size = Math.sqrt(normal[i * 3] ** 2 + normal[i * 3 + 1] ** 2 + normal[i * 3 + 2] ** 2) || 1
-        for (let r = 0; r < 3; r += 1) normal[i * 3 + r] /= size
       }
     }
   }

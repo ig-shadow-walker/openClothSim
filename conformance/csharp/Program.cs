@@ -10,6 +10,7 @@ using OpenClothSim.Core;
 static class Program
 {
     static readonly Dictionary<string, Array> Records = new Dictionary<string, Array>();
+    static readonly string[] Parts = { "dress", "cape" };
     static bool _failed;
 
     static T[] Get<T>(string name) => (T[])Records[name];
@@ -63,8 +64,14 @@ static class Program
             var solids = Body.Solids(bodySet, body, 1 / Garment.UnitOf(bodySet, body, worlds[0]), Hold.UpOf(bodySet, worlds[0]));
             Compare(name + ".solidBones", solids.Select(s => (double)s.Bone), 0);
             Compare(name + ".solidReach", solids.SelectMany(s => s.Solid.Reach).Select(v => (double)v), 1e-6);
-            Garment under = null;
-            foreach (var part in new[] { "dress", "cape" })
+            /* Each is put on and drawn before the next is made: a garment worn over a cloth one meets it where it is drawn. */
+            var skinned = Get<int>(name + ".skin")[0];
+            var worn = new List<Garment>();
+            var toBinds = new List<double[]>();
+            var helds = new List<byte[]>();
+            var ats = new List<List<float>>();
+            WornMesh MeshOf(string part, DrawnCloth drawn) => new WornMesh { Skin = SkinOf(part), Normals = Get<float>(part + ".normals"), Triangles = Get<int>(part + ".triangles"), Drawn = drawn };
+            foreach (var part in Parts)
             {
                 var set = new BoneSet();
                 set.AddSkin(names, names, Get<double>("inverses"), out _);
@@ -72,34 +79,56 @@ static class Program
                 for (var b = 0; b < names.Length; b++) set.Parents[b] = parents[b];
                 var skin = SkinOf(part);
                 var held = Hold.ByRegion(set, skin, part == "dress" ? HoldRegion.Top | HoldRegion.Chest | HoldRegion.Waist : HoldRegion.Top, part == "dress" ? 0.12 : 0.06, Hold.UpOf(set, worlds[0]));
-                var worn = under == null ? new Worn[0] : new[] { new Worn { Skin = SkinOf("dress"), Use = under.HeldPoints() } };
+                var under = worn.Count > 0 ? worn[0] : null;
                 var garment = Garment.Create(new GarmentInput
                 {
                     Bones = set, World = worlds[0], Skin = skin, Normals = Get<float>(part + ".normals"), Held = held,
                     Freedom = part == "dress" && Get<byte>(name + ".painted")[0] == 1 ? Get<float>("dress.freedom") : null,
-                    Solids = Body.SolidsOver(set, solids, worn),
+                    Solids = Body.SolidsOver(set, solids, under == null ? new Worn[0] : new[] { new Worn { Skin = SkinOf("dress"), Use = under.HeldPoints() } }),
+                    Triangles = Get<int>(part + ".triangles"),
+                    Contact = skinned == 0 ? null : new Contact
+                    {
+                        Body = new[] { MeshOf("bare", null), MeshOf("belt", null) },
+                        Beneath = under == null ? new WornMesh[0] : new[] { MeshOf("dress", under.Drawn) },
+                        Light = skinned == 1,
+                    },
                 });
                 garment.Reset(worlds[0], 0);
-                var at = new List<float>(garment.Solver.At);
-                for (var frame = 1; frame < times.Length; frame++)
-                {
-                    garment.Step(times[frame], worlds[frame], 0);
-                    if (frame % 15 == 0) at.AddRange(garment.Solver.At);
-                }
                 garment.Draw(back);
-                var id = $"{name}.{part}.";
-                Compare(id + "toBind", toBind, 1e-9);
-                Compare(id + "held", held.Select(v => (double)v), 0);
+                worn.Add(garment);
+                toBinds.Add(toBind);
+                helds.Add(held);
+                ats.Add(new List<float>(garment.Solver.At));
+            }
+            for (var frame = 1; frame < times.Length; frame++)
+            for (var g = 0; g < worn.Count; g++)
+            {
+                worn[g].Step(times[frame], worlds[frame], 0);
+                worn[g].Draw(back);
+                if (frame % 15 == 0) ats[g].AddRange(worn[g].Solver.At);
+            }
+            for (var g = 0; g < worn.Count; g++)
+            {
+                var garment = worn[g];
+                var id = $"{name}.{Parts[g]}.";
+                Compare(id + "toBind", toBinds[g], 1e-9);
+                Compare(id + "held", helds[g].Select(v => (double)v), 0);
                 Compare(id + "edges", garment.Rig.Edges.Select(v => (double)v), 0);
                 Compare(id + "rest", garment.Rig.Rest.Select(v => (double)v), 1e-6);
                 Compare(id + "along", garment.Rig.Along.Select(v => (double)v), 1e-6);
                 Compare(id + "near", garment.Rig.NearHandles.Select(v => (double)v), 0);
                 Compare(id + "weights", garment.Rig.Weights.Select(v => (double)v), 1e-5);
                 Compare(id + "probes", garment.ProbesNow.Select(v => (double)v), 1e-5);
-                Compare(id + "at", at.Select(v => (double)v), 1e-3);
+                Compare(id + "surface", garment.Ties.SelectMany(t => t.Surface.Rest).Select(v => (double)v), 1e-6);
+                Compare(id + "facing", garment.Ties.SelectMany(t => t.Surface.RestNormal).Select(v => (double)v), 1e-5);
+                Compare(id + "turned", garment.Ties.SelectMany(t => t.Surface.Normal).Select(v => (double)v), 2e-2);
+                Compare(id + "beside", garment.Ties.SelectMany(t => t.Surface.Beside).Select(v => (double)v), 0);
+                Compare(id + "made", garment.Ties.SelectMany(t => t.Made).Select(v => (double)v), 0);
+                Compare(id + "off", garment.Ties.SelectMany(t => t.Off).Select(v => (double)v), 1e-5);
+                Compare(id + "over", garment.Ties.SelectMany(t => t.Now).Select(v => (double)v), 0);
+                Compare(id + "at", ats[g].Select(v => (double)v), 1e-3);
                 Compare(id + "position", garment.Position.Select(v => (double)v), 1e-3);
                 Compare(id + "normal", garment.Normal.Select(v => (double)v), 2e-2);
-                under = garment;
             }
         }
         Console.WriteLine(_failed ? "The C# core differs from the TypeScript one." : "The C# core does what the TypeScript one does.");

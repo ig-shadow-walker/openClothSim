@@ -44,6 +44,10 @@ namespace OpenClothSim.Core
         public int Most = 640;
         /// <summary>Whether hands stay outside the cloth.</summary>
         public bool Hands = true;
+        /// <summary>The garment's triangles, three point numbers each; null when every three points are one.</summary>
+        public int[] Triangles;
+        /// <summary>The skin the cloth meets, besides the solids. Null for the solids alone.</summary>
+        public Contact Contact;
     }
 
     /// <summary>
@@ -65,13 +69,22 @@ namespace OpenClothSim.Core
         /// <summary>Each solid's matrix, and each probe, this frame.</summary>
         public readonly float[] SolidsNow;
         public readonly float[] ProbesNow;
+        /// <summary>The skin its handles are tied to: what lies over it first, what it lies on last. Empty without contact.</summary>
+        public readonly List<SurfaceTies> Ties;
+        /// <summary>Where it was last drawn, in the scene: what a garment worn over it meets.</summary>
+        public readonly DrawnCloth Drawn;
         readonly BoneSet _bones;
         readonly Skin _skin;
         readonly float[] _normals;
         readonly SmoothDraw _smooth;
+        readonly Cover _cover;
+        /// <summary>Seconds stepped since it was last drawn.</summary>
+        double _waited;
         readonly double _metre;
         readonly List<int> _used = new List<int>();
-        readonly float[] _skinMatrix, _boneTurn, _base, _carried, _handles, _all;
+        /// <summary>The bones that only the skin it meets is moved by.</summary>
+        readonly List<int> _worn = new List<int>();
+        readonly float[] _skinMatrix, _boneTurn, _base, _carried, _handles;
         double _unit;
 
         /// <summary>Null when nothing of the garment is free to move: leave it a skinned mesh.</summary>
@@ -108,8 +121,8 @@ namespace OpenClothSim.Core
                 Solids.Insert(at, entry);
             }
 
-            var arms = input.Hands ? ClothArms.Find(bones, _metre / unit) : null;
-            var under = arms?.Under(rig, bones);
+            var arms = ClothArms.Find(bones, _metre / unit);
+            var under = input.Hands ? arms?.Under(rig, bones) : null;
             ClothUnderArms underArms = null;
             if (under != null)
             {
@@ -118,6 +131,16 @@ namespace OpenClothSim.Core
                 for (var c = 0; c < Solids.Count; c++) underArms.Solids[c] = arms.IsLowerArm(Solids[c].Bone) ? (byte)1 : (byte)0;
             }
             ProbesNow = new float[(Arms?.Count ?? 0) * ClothArms.Probe];
+            var contact = input.Contact;
+            Ties = contact != null
+                ? contact.Tie(rig, bones, new WornMesh { Skin = _skin, Normals = _normals, Triangles = input.Triangles }, arms, under != null, _metre / unit)
+                : new List<SurfaceTies>();
+            ClothSurfaces surfaces = null;
+            if (Ties.Count > 0)
+            {
+                surfaces = new ClothSurfaces { Ties = Ties, Solids = new byte[Solids.Count] };
+                for (var c = 0; c < Solids.Count; c++) surfaces.Solids[c] = Solids[c].Skin ? (byte)1 : (byte)0;
+            }
             var shapes = new List<Solid>();
             foreach (var entry in Solids) shapes.Add(entry.Solid);
             Solver = new ClothSolver(
@@ -130,7 +153,8 @@ namespace OpenClothSim.Core
                 shapes,
                 unit,
                 Hold.HandleFreedom(rig.Count, rig.Own, input.Freedom),
-                underArms);
+                underArms,
+                surfaces);
             var places = new float[rig.Count * 3];
             for (var c = 0; c < Solids.Count; c++)
             {
@@ -141,6 +165,10 @@ namespace OpenClothSim.Core
             var isUsed = new HashSet<int>();
             for (var k = 0; k < rig.Shares.Length; k++)
                 if (rig.Shares[k] > 0 && isUsed.Add(rig.Bones[k])) _used.Add(rig.Bones[k]);
+            var isWorn = new HashSet<int>();
+            foreach (var ties in Ties)
+            foreach (var b in ties.Surface.Bones)
+                if (!isUsed.Contains(b) && isWorn.Add(b)) _worn.Add(b);
             _skinMatrix = new float[bones.Count * 16];
             _boneTurn = new float[bones.Count * 4];
             _base = new float[rig.Count * 3];
@@ -148,15 +176,18 @@ namespace OpenClothSim.Core
             _handles = new float[rig.Count * 16];
             SolidsNow = new float[Solids.Count * 16];
             _smooth = SmoothDraw.Create(rig, _skin.Points, _normals);
-            Position = _smooth?.Position ?? new float[_skin.Points.Length];
-            Normal = _smooth != null ? _smooth.Normal : _normals != null ? new float[_normals.Length] : null;
-            _all = _smooth == null ? new float[rig.Count * 16] : null;
+            Position = new float[_skin.Points.Length];
+            Normal = _normals != null ? new float[_normals.Length] : null;
+            Drawn = _smooth?.Scene ?? new DrawnCloth { At = new float[_skin.Points.Length], Normal = _normals != null ? new float[_normals.Length] : null };
+            if (Ties.Count > 0) _cover = new Cover(rig, _skin.Points, input.Triangles, Ties, _metre / unit, Solver.Pressed, contact.Light ? CoverLimits.Light : CoverLimits.Full);
         }
 
         /// <summary>Advances the cloth <paramref name="dt"/> seconds to the pose <paramref name="world"/> (each bone's matrix in the scene). <paramref name="ground"/>: its height, negative infinity for none.</summary>
         public void Step(double dt, float[] world, double ground = double.NegativeInfinity)
         {
             Carry(world);
+            foreach (var ties in Ties) ties.Surface.Pose(_skinMatrix, false);
+            _waited += dt;
             Solver.Advance(dt, _base, SolidsNow, ground, Arms != null ? ProbesNow : null);
         }
 
@@ -164,6 +195,8 @@ namespace OpenClothSim.Core
         public void Reset(float[] world, double ground = double.NegativeInfinity)
         {
             Carry(world);
+            foreach (var ties in Ties) ties.Surface.Pose(_skinMatrix, true);
+            _cover?.Forget();
             Solver.Reset(_base, SolidsNow, ground, Arms != null ? ProbesNow : null);
         }
 
@@ -181,6 +214,7 @@ namespace OpenClothSim.Core
                 var scale = Matrix.RotationOf(e, b * 16, turns, b * 4);
                 if (u == 0) _unit = scale > 0 ? scale : 1;
             }
+            foreach (var b in _worn) Matrix.Multiply(world, b * 16, _bones.Inverses, b * 16, e, b * 16);
             Arms?.Read(world, _metre, _unit, ProbesNow);
             for (var n = 0; n < rig.Count; n++)
             {
@@ -247,38 +281,31 @@ namespace OpenClothSim.Core
                 to[o + 14] = (float)(at[n * 3 + 2] - (to[o + 2] * rx + to[o + 6] * ry + to[o + 10] * rz));
                 to[o + 15] = 1;
             }
-            if (_smooth != null) _smooth.Update(at, to, into);
-            else DrawByHandles(into);
+            if (_smooth != null) _smooth.Update(at, to);
+            else DrawByHandles();
+            _cover?.Settle(Drawn.At, s, _waited);
+            _waited = 0;
+            SmoothDraw.CarryInto(into, Drawn, Position, Normal);
         }
 
         /// <summary>A garment with no triangle in its net (a strap, a cord): each point follows its handles.</summary>
-        void DrawByHandles(double[] into)
+        void DrawByHandles()
         {
             var rig = Rig;
             var p = _skin.Points;
+            var position = Drawn.At;
+            var normal = Drawn.Normal;
             var m = new double[16];
-            for (var n = 0; n < rig.Count; n++)
-            for (var col = 0; col < 4; col++)
-            for (var row = 0; row < 3; row++)
-            {
-                var h = n * 16 + col * 4;
-                _all[h + row] = (float)(into[row] * _handles[h] + into[4 + row] * _handles[h + 1] + into[8 + row] * _handles[h + 2] + (col == 3 ? into[12 + row] : 0));
-            }
             for (var i = 0; i < p.Length / 3; i++)
             {
                 Array.Clear(m, 0, 16);
                 for (var k = i * ClothRig.Near; k < i * ClothRig.Near + ClothRig.Near; k++)
-                for (var c = 0; c < 16; c++) m[c] += (double)rig.Weights[k] * _all[rig.NearHandles[k] * 16 + c];
+                for (var c = 0; c < 16; c++) m[c] += (double)rig.Weights[k] * _handles[rig.NearHandles[k] * 16 + c];
                 for (var r = 0; r < 3; r++)
                 {
-                    Position[i * 3 + r] = (float)(m[r] * p[i * 3] + m[4 + r] * p[i * 3 + 1] + m[8 + r] * p[i * 3 + 2] + m[12 + r]);
-                    if (Normal != null) Normal[i * 3 + r] = (float)(m[r] * _normals[i * 3] + m[4 + r] * _normals[i * 3 + 1] + m[8 + r] * _normals[i * 3 + 2]);
+                    position[i * 3 + r] = (float)(m[r] * p[i * 3] + m[4 + r] * p[i * 3 + 1] + m[8 + r] * p[i * 3 + 2] + m[12 + r]);
+                    if (normal != null) normal[i * 3 + r] = (float)(m[r] * _normals[i * 3] + m[4 + r] * _normals[i * 3 + 1] + m[8 + r] * _normals[i * 3 + 2]);
                 }
-                if (Normal == null) continue;
-                double nx = Normal[i * 3], ny = Normal[i * 3 + 1], nz = Normal[i * 3 + 2];
-                var size = Math.Sqrt(nx * nx + ny * ny + nz * nz);
-                if (size == 0) size = 1;
-                for (var r = 0; r < 3; r++) Normal[i * 3 + r] = (float)(Normal[i * 3 + r] / size);
             }
         }
 

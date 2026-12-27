@@ -106,7 +106,7 @@ export function bodySolids(bones: BoneSet, skin: Skin, metre: number, up: ArrayL
     made.push({ bone, solid: solidFromPoints(inBone, SHRINK), weight: all.length })
   })
   made.sort((a, b) => b.weight - a.weight)
-  return made.slice(0, MOST).map(({ bone, solid }) => ({ bone, solid }))
+  return made.slice(0, MOST).map(({ bone, solid }) => ({ bone, solid, skin: true }))
 }
 
 /**
@@ -131,7 +131,7 @@ export function solidsOver(bones: BoneSet, solids: ReadonlyArray<BoneSolid>, wor
       more[solidOf.get(bone)!].push(p[0], p[1], p[2])
     }
   }
-  return solids.map(({ bone, solid }, c) => ({ bone, solid: more[c].length > 0 ? solidWith(solid, more[c]) : solid }))
+  return solids.map(({ bone, solid, skin }, c) => ({ bone, solid: more[c].length > 0 ? solidWith(solid, more[c]) : solid, skin }))
 }
 
 /** A bind space point in bone `b`'s own space, into `out` at `o`. */

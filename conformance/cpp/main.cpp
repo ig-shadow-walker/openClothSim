@@ -110,7 +110,18 @@ int main(int count, char** args)
         }
         Compare<int>(name + ".solidBones", solidBones, 0);
         Compare<float>(name + ".solidReach", solidReach, 1e-6);
-        std::unique_ptr<Garment> under;
+        /* Each is put on and drawn before the next is made: a garment worn over a cloth one meets it where it is drawn. */
+        const auto skinned = Get<int>(name + ".skin")[0];
+        const auto MeshOf = [&](const std::string& part, std::shared_ptr<const DrawnCloth> drawn) { return WornMesh{ SkinOf(part), Get<float>(part + ".normals"), Get<int>(part + ".triangles"), std::move(drawn) }; };
+        struct Made
+        {
+            std::string Part;
+            std::vector<double> ToBind;
+            std::vector<uint8_t> Held;
+            std::unique_ptr<OpenCloth::Garment> Garment;
+            std::vector<float> At;
+        };
+        std::vector<Made> worn;
         for (const std::string part : { "dress", "cape" })
         {
             const auto dress = part == "dress";
@@ -121,34 +132,73 @@ int main(int count, char** args)
             input.World = first;
             input.Skin = SkinOf(part);
             input.Normals = Get<float>(part + ".normals");
+            input.Triangles = Get<int>(part + ".triangles");
             input.Held = Hold::ByRegion(input.Bones, input.Skin, dress ? HoldTop | HoldChest | HoldWaist : HoldTop, dress ? 0.12 : 0.06, Hold::UpOf(input.Bones, first));
             if (dress && Get<uint8_t>(name + ".painted")[0] == 1) input.Freedom = Get<float>("dress.freedom");
-            std::vector<Worn> worn;
-            if (under) worn.push_back({ SkinOf("dress"), under->HeldPoints() });
-            input.Solids = Body::SolidsOver(input.Bones, solids, worn);
+            const auto* under = worn.empty() ? nullptr : worn[0].Garment.get();
+            std::vector<Worn> beneath;
+            if (under) beneath.push_back({ SkinOf("dress"), under->HeldPoints() });
+            input.Solids = Body::SolidsOver(input.Bones, solids, beneath);
+            if (skinned != 0)
+            {
+                auto contact = std::make_shared<Contact>();
+                contact->Body = { MeshOf("bare", nullptr), MeshOf("belt", nullptr) };
+                if (under) contact->Beneath = { MeshOf("dress", under->Drawn) };
+                contact->Light = skinned == 1;
+                input.Contact = contact;
+            }
             const auto held = input.Held;
             auto garment = Garment::Create(std::move(input));
             garment->Reset(first, 0);
-            auto at = garment->Solver->At;
-            for (size_t frame = 1; frame < times.size(); frame++)
-            {
-                garment->Step(times[frame], World(frame), 0);
-                if (frame % 15 == 0) at.insert(at.end(), garment->Solver->At.begin(), garment->Solver->At.end());
-            }
             garment->Draw(back);
-            const auto id = name + "." + part + ".";
-            Compare<double>(id + "toBind", toBind, 1e-9);
-            Compare<uint8_t>(id + "held", held, 0);
+            auto at = garment->Solver->At;
+            worn.push_back({ part, toBind, held, std::move(garment), std::move(at) });
+        }
+        for (size_t frame = 1; frame < times.size(); frame++)
+        {
+            const auto world = World(frame);
+            for (auto& entry : worn)
+            {
+                entry.Garment->Step(times[frame], world, 0);
+                entry.Garment->Draw(back);
+                if (frame % 15 == 0) entry.At.insert(entry.At.end(), entry.Garment->Solver->At.begin(), entry.Garment->Solver->At.end());
+            }
+        }
+        for (const auto& entry : worn)
+        {
+            const auto& garment = entry.Garment;
+            const auto id = name + "." + entry.Part + ".";
+            std::vector<float> surface, facing, turned, off;
+            std::vector<int> beside, made, over;
+            const auto Join = [](auto& to, const auto& from) { to.insert(to.end(), from.begin(), from.end()); };
+            for (const auto& ties : garment->Ties)
+            {
+                Join(surface, ties->Surface->Rest);
+                Join(facing, ties->Surface->RestNormal);
+                Join(turned, ties->Surface->Normal);
+                Join(beside, ties->Surface->Beside);
+                Join(made, ties->Made);
+                Join(off, ties->Off);
+                Join(over, ties->Now);
+            }
+            Compare<double>(id + "toBind", entry.ToBind, 1e-9);
+            Compare<uint8_t>(id + "held", entry.Held, 0);
             Compare<int>(id + "edges", garment->Rig.Edges, 0);
             Compare<float>(id + "rest", garment->Rig.Rest, 1e-6);
             Compare<float>(id + "along", garment->Rig.Along, 1e-6);
             Compare<int>(id + "near", garment->Rig.NearHandles, 0);
             Compare<float>(id + "weights", garment->Rig.Weights, 1e-5);
             Compare<float>(id + "probes", garment->ProbesNow, 1e-5);
-            Compare<float>(id + "at", at, 1e-3);
+            Compare<float>(id + "surface", surface, 1e-6);
+            Compare<float>(id + "facing", facing, 1e-5);
+            Compare<float>(id + "turned", turned, 2e-2);
+            Compare<int>(id + "beside", beside, 0);
+            Compare<int>(id + "made", made, 0);
+            Compare<float>(id + "off", off, 1e-5);
+            Compare<int>(id + "over", over, 0);
+            Compare<float>(id + "at", entry.At, 1e-3);
             Compare<float>(id + "position", garment->Position(), 1e-3);
             Compare<float>(id + "normal", garment->Normal(), 2e-2);
-            under = std::move(garment);
         }
     }
     std::printf(Failed ? "The C++ core differs from the TypeScript one.\n" : "The C++ core does what the TypeScript one does.\n");

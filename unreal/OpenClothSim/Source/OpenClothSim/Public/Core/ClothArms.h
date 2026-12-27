@@ -158,6 +158,13 @@ public:
         return arms;
     }
 
+    // Puts 1 in `to` for each limb (as `BoneSet::Carriers` numbers them) that is one of these arms.
+    void MarkLimbs(const std::vector<int>& limbOf, std::vector<uint8_t>& to) const
+    {
+        for (const auto& arm : _arms)
+            if (limbOf[arm.Upper] > 0) to[limbOf[arm.Upper]] = 1;
+    }
+
     // Fills `Probe` numbers a probe for the pose the bones are in. `world`: each bone's matrix in
     // the scene. `metre`: scene units in a metre; `unit`: scene units in one of bind space.
     void Read(const std::vector<float>& world, double metre, double unit, std::vector<float>& into) const

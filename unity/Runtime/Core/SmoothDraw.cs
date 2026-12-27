@@ -18,9 +18,8 @@ namespace OpenClothSim.Core
         /// <summary>A triangle is near a point within this many spacings of its edge.</summary>
         const double NearWithin = 0.75;
 
-        /// <summary>The drawn points and normals, written by <see cref="Update"/>.</summary>
-        public readonly float[] Position;
-        public readonly float[] Normal;
+        /// <summary>The drawn points and normals in the scene, written by <see cref="Update"/>.</summary>
+        public readonly DrawnCloth Scene;
 
         readonly ClothRig _rig;
         readonly float[] _points, _normals;
@@ -124,8 +123,7 @@ namespace OpenClothSim.Core
             _sides = new double[_triCount * 6];
             _lift = new double[_triCount * 3];
             _turn = new double[_triCount * 9];
-            Position = new float[total * 3];
-            Normal = normals != null ? new float[total * 3] : null;
+            Scene = new DrawnCloth { At = new float[total * 3], Normal = normals != null ? new float[total * 3] : null };
         }
 
         /// <summary>Triangles of the net: three handles each joined to the other two, well shaped.</summary>
@@ -170,10 +168,10 @@ namespace OpenClothSim.Core
         }
 
         /// <summary>
-        /// Writes every point. <paramref name="at"/>: each handle now. <paramref name="handles"/>: each handle's rest-to-scene
-        /// matrix. <paramref name="e"/>: the matrix from the scene to the space to draw in.
+        /// Writes every point of <see cref="Scene"/>. <paramref name="at"/>: each handle now. <paramref name="handles"/>: each
+        /// handle's rest-to-scene matrix.
         /// </summary>
-        public void Update(float[] at, float[] handles, double[] e)
+        public void Update(float[] at, float[] handles)
         {
             var frame = _frame;
             for (var t = 0; t < _triCount; t++)
@@ -195,7 +193,7 @@ namespace OpenClothSim.Core
                 _lift[t * 3] = frame[6] * frame[9];
                 _lift[t * 3 + 1] = frame[7] * frame[9];
                 _lift[t * 3 + 2] = frame[8] * frame[9];
-                if (Normal == null) continue;
+                if (Scene.Normal == null) continue;
                 var q = t * 9;
                 for (var row = 0; row < 3; row++)
                 for (var col = 0; col < 3; col++)
@@ -237,25 +235,42 @@ namespace OpenClothSim.Core
                         x += w * (_corner[t * 3] + u * _sides[t * 6] + v * _sides[t * 6 + 3] + off * _lift[t * 3]);
                         y += w * (_corner[t * 3 + 1] + u * _sides[t * 6 + 1] + v * _sides[t * 6 + 4] + off * _lift[t * 3 + 1]);
                         z += w * (_corner[t * 3 + 2] + u * _sides[t * 6 + 2] + v * _sides[t * 6 + 5] + off * _lift[t * 3 + 2]);
-                        if (Normal == null) continue;
+                        if (Scene.Normal == null) continue;
                         var q = t * 9;
                         nx += w * (_turn[q] * rx + _turn[q + 3] * ry + _turn[q + 6] * rz);
                         ny += w * (_turn[q + 1] * rx + _turn[q + 4] * ry + _turn[q + 7] * rz);
                         nz += w * (_turn[q + 2] * rx + _turn[q + 5] * ry + _turn[q + 8] * rz);
                     }
                 }
-                Position[i * 3] = (float)(e[0] * x + e[4] * y + e[8] * z + e[12]);
-                Position[i * 3 + 1] = (float)(e[1] * x + e[5] * y + e[9] * z + e[13]);
-                Position[i * 3 + 2] = (float)(e[2] * x + e[6] * y + e[10] * z + e[14]);
-                if (Normal == null) continue;
+                Scene.At[i * 3] = (float)x;
+                Scene.At[i * 3 + 1] = (float)y;
+                Scene.At[i * 3 + 2] = (float)z;
+                if (Scene.Normal == null) continue;
+                Scene.Normal[i * 3] = (float)nx;
+                Scene.Normal[i * 3 + 1] = (float)ny;
+                Scene.Normal[i * 3 + 2] = (float)nz;
+            }
+        }
+
+        /// <summary>Points and normals taken from the scene into another space: <paramref name="e"/> is the matrix there.</summary>
+        internal static void CarryInto(double[] e, DrawnCloth scene, float[] position, float[] normal)
+        {
+            for (var i = 0; i < position.Length; i += 3)
+            {
+                double x = scene.At[i], y = scene.At[i + 1], z = scene.At[i + 2];
+                position[i] = (float)(e[0] * x + e[4] * y + e[8] * z + e[12]);
+                position[i + 1] = (float)(e[1] * x + e[5] * y + e[9] * z + e[13]);
+                position[i + 2] = (float)(e[2] * x + e[6] * y + e[10] * z + e[14]);
+                if (normal == null) continue;
+                double nx = scene.Normal[i], ny = scene.Normal[i + 1], nz = scene.Normal[i + 2];
                 var ox = e[0] * nx + e[4] * ny + e[8] * nz;
                 var oy = e[1] * nx + e[5] * ny + e[9] * nz;
                 var oz = e[2] * nx + e[6] * ny + e[10] * nz;
                 var size = Math.Sqrt(ox * ox + oy * oy + oz * oz);
                 if (size == 0) size = 1;
-                Normal[i * 3] = (float)(ox / size);
-                Normal[i * 3 + 1] = (float)(oy / size);
-                Normal[i * 3 + 2] = (float)(oz / size);
+                normal[i] = (float)(ox / size);
+                normal[i + 1] = (float)(oy / size);
+                normal[i + 2] = (float)(oz / size);
             }
         }
 

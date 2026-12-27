@@ -179,6 +179,67 @@ namespace OpenClothSim.Tests
             else Assert.That(deepest, Is.GreaterThan(0.05f), "without it, the skirt goes through the ball");
         }
 
+        /// <summary>How far the furthest drawn point is outside a garment worn over it, by the plane at that one's nearest point. Below its hem (its first ring) nothing covers it.</summary>
+        static float Outside(OpenCloth.Running inner, OpenCloth.Running outer)
+        {
+            var points = outer.Mesh.vertices;
+            var normals = outer.Mesh.normals;
+            float worst = 0;
+            foreach (var p in inner.Mesh.vertices)
+            {
+                var nearest = 0;
+                for (var i = 1; i < points.Length; i++)
+                    if ((points[i] - p).sqrMagnitude < (points[nearest] - p).sqrMagnitude) nearest = i;
+                if (nearest >= Around && (points[nearest] - p).magnitude < 0.05f) worst = Mathf.Max(worst, Vector3.Dot(p - points[nearest], normals[nearest]));
+            }
+            return worst;
+        }
+
+        [TestCase(OpenCloth.SkinContact.Full)]
+        [TestCase(OpenCloth.SkinContact.Light)]
+        [TestCase(OpenCloth.SkinContact.Off)]
+        public void StaysUnderABelt(OpenCloth.SkinContact skin)
+        {
+            const float belt = 0.2f;
+            Tubes("Belt", (Vector2.zero, Between(0.97f, 1.03f, 5), new[] { belt, belt, belt, belt, belt }, _hips));
+            _cloth.skin = skin;
+            var cloth = Start();
+            Assert.That(cloth.Garment.Ties.Count, Is.EqualTo(skin == OpenCloth.SkinContact.Off ? 0 : 2), "tied to the belt and to the skin");
+            float through = 0;
+            for (var frame = 0; frame < 120; frame++)
+            {
+                _hips.localPosition = new Vector3(Mathf.Sin(frame * 0.2f) * 0.15f, 1, 0);
+                _thighL.localRotation = Quaternion.Euler(-Mathf.Sin(Mathf.Min(1, frame / 40f) * Mathf.PI / 2) * 50, 0, 0);
+                _cloth.Step(1f / 60);
+                foreach (var point in cloth.Mesh.vertices)
+                {
+                    var p = _hips.InverseTransformPoint(point);
+                    if (Mathf.Abs(p.y) < 0.03f) through = Mathf.Max(through, new Vector2(p.x, p.z).magnitude - belt);
+                }
+            }
+            if (skin == OpenCloth.SkinContact.Off) Assert.That(through, Is.GreaterThan(0.015f), "without it, the skirt swings through the belt");
+            else Assert.That(through, Is.LessThan(0.002f));
+        }
+
+        [Test]
+        public void AGarmentOverAnotherIsMadeAfterItAndStaysOutsideIt()
+        {
+            var coat = Tubes("Coat", (Vector2.zero, Between(0.5f, 1.12f, 26), Between(0.31f, 0.18f, 26), _hips));
+            // Listed first, and still made after what it is worn over.
+            _cloth.garments.Insert(0, new OpenCloth.GarmentSettings { renderer = coat, over = { _skirt } });
+            _root.SetActive(true);
+            _cloth.Rebuild();
+            Assert.That(_cloth.Cloths.Select(cloth => cloth.Source), Is.EqualTo(new[] { _skirt, coat }));
+            float worst = 0;
+            for (var frame = 0; frame < 120; frame++)
+            {
+                _thighL.localRotation = Quaternion.Euler(-Mathf.Sin(Mathf.Min(1, frame / 40f) * Mathf.PI / 2) * 60, 0, 0);
+                _cloth.Step(1f / 60);
+                if (frame % 4 == 0) worst = Mathf.Max(worst, Outside(_cloth.Cloths[0], _cloth.Cloths[1]));
+            }
+            Assert.That(worst, Is.LessThan(0.003f));
+        }
+
         [Test]
         public void HeldAllOverStaysASkinnedMesh()
         {

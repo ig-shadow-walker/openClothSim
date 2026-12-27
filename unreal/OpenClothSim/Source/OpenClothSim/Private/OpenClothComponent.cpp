@@ -188,6 +188,16 @@ void ReadSection(FBones& Bones, const FPart& Part, OpenCloth::Skin& Skin, std::v
 	}
 }
 
+/** The triangles of a section, by the numbers ReadSection gives its points. */
+void ReadTriangles(const FPart& Part, std::vector<int>& To, int32 First)
+{
+	const FSkeletalMeshLODRenderData& Lod = *RenderDataOf(Part.Component);
+	const FSkelMeshRenderSection& Section = Lod.RenderSections[Part.Section];
+	TArray<uint32> Indices;
+	Lod.MultiSizeIndexContainer.GetIndexBuffer(Indices);
+	for (uint32 Index = Section.BaseIndex; Index < Section.BaseIndex + Section.NumTriangles * 3; Index++) To.push_back(First + (int32)(Indices[Index] - Section.BaseVertexIndex));
+}
+
 /** A section of a garment as it is drawn: its triangles and UVs, and its points as they are this frame. */
 struct FDrawnSection
 {
@@ -359,10 +369,12 @@ bool UOpenClothComponent::Rebuild()
 	{
 		const FOpenClothGarment* Settings;
 		TArray<FPart> Parts, Over;
-		bool bIsUnder = false;
+		int32 Layer = 0;
+
+		bool IsOver(const FWanted& Other) const { return Over.ContainsByPredicate([&Other](const FPart& Part) { return Other.Parts.Contains(Part); }); }
 	};
 	TArray<FWanted> Wanted;
-	TArray<FPart> NotBody, AllOver;
+	TArray<FPart> NotBody;
 	const auto KeepReadable = [](TArray<FPart>& Parts) { Parts.RemoveAll([](const FPart& Part) { return !Cast<USkeletalMesh>(Part.Component->GetSkinnedAsset()) || !IsReadable(Part.Component); }); };
 	for (const FOpenClothGarment& Garment : Garments)
 	{
@@ -375,7 +387,6 @@ bool UOpenClothComponent::Rebuild()
 		Want.Over.RemoveAll([&Want](const FPart& Part) { return Want.Parts.Contains(Part); });
 		NotBody.Append(Want.Parts);
 		NotBody.Append(Want.Over);
-		AllOver.Append(Want.Over);
 		if (!Want.Parts.IsEmpty()) Wanted.Add(MoveTemp(Want));
 	}
 	if (Wanted.IsEmpty()) return false;
@@ -396,7 +407,13 @@ bool UOpenClothComponent::Rebuild()
 	Origin = Owner->GetActorLocation();
 
 	/* THE BODY'S SOLIDS, in their own bones' space: the same whatever space a garment was bound in. */
-	std::vector<std::pair<std::string, Solid>> Solids;
+	struct FNamedSolid
+	{
+		std::string Bone;
+		OpenCloth::Solid Solid;
+		bool bIsSkin;
+	};
+	std::vector<FNamedSolid> Solids;
 	if (!BodyParts.IsEmpty())
 	{
 		FBones Bones;
@@ -406,15 +423,25 @@ bool UOpenClothComponent::Rebuild()
 		FBones::Read(Bones.Refs, Origin, World);
 		if (BodySkin.Count() > 0)
 			for (const BoneSolid& Entry : OpenCloth::Body::Solids(Bones.Set, BodySkin, Metre / Garment::UnitOf(Bones.Set, BodySkin, World), Hold::UpOf(Bones.Set, World)))
-				Solids.emplace_back(Bones.Set.Names[Entry.Bone], Entry.Solid);
+				Solids.push_back({ Bones.Set.Names[Entry.Bone], Entry.Solid, Entry.Skin });
 	}
 	for (const FOpenClothCapsule& Capsule : ExtraCapsules)
-		Solids.emplace_back(TCHAR_TO_UTF8(*Capsule.Bone.ToString().ToLower()), Solid::FromCapsule(Capsule.Start.X, Capsule.Start.Z, Capsule.Start.Y, Capsule.End.X, Capsule.End.Z, Capsule.End.Y, Capsule.Radius));
+		Solids.push_back({ TCHAR_TO_UTF8(*Capsule.Bone.ToString().ToLower()), Solid::FromCapsule(Capsule.Start.X, Capsule.Start.Z, Capsule.Start.Y, Capsule.End.X, Capsule.End.Z, Capsule.End.Y, Capsule.Radius), false });
 
-	/* THE GARMENTS, those worn underneath first: one over another is kept off what the lower one holds. */
-	for (FWanted& Want : Wanted) Want.bIsUnder = Want.Parts.ContainsByPredicate([&AllOver](const FPart& Part) { return AllOver.Contains(Part); });
-	Wanted.StableSort([](const FWanted& A, const FWanted& B) { return A.bIsUnder && !B.bIsUnder; });
+	/* THE GARMENTS, those worn underneath first: one over another meets the lower one where it was just drawn. */
+	for (int32 Pass = 0; Pass < Wanted.Num(); Pass++)
+		for (FWanted& Want : Wanted)
+			for (const FWanted& Other : Wanted)
+				if (&Want != &Other && Want.IsOver(Other)) Want.Layer = FMath::Min(FMath::Max(Want.Layer, Other.Layer + 1), Wanted.Num());
+	Wanted.StableSort([](const FWanted& A, const FWanted& B) { return A.Layer < B.Layer; });
 	TArray<TPair<FPart, std::vector<uint8_t>>> HeldOf;
+	struct FMade
+	{
+		TArray<FPart> Parts;
+		std::shared_ptr<const DrawnCloth> Drawn;
+	};
+	TArray<FMade> Made;
+	const bool bIsMet = SkinContact != EOpenClothSkinContact::Off;
 	for (const FWanted& Want : Wanted)
 	{
 		const FOpenClothGarment& Settings = *Want.Settings;
@@ -434,6 +461,7 @@ bool UOpenClothComponent::Rebuild()
 			FDrawnSection& To = Cloth->Sections.AddDefaulted_GetRef();
 			To.First = Input.Skin.Count();
 			ReadSection(Bones, Part, Input.Skin, &Input.Normals);
+			ReadTriangles(Part, Input.Triangles, To.First);
 			To.Vertices.SetNumZeroed(From.NumVertices);
 			To.Normals.SetNumZeroed(From.NumVertices);
 			To.Along.SetNumZeroed(From.NumVertices);
@@ -463,13 +491,38 @@ bool UOpenClothComponent::Rebuild()
 			for (const TPair<FPart, std::vector<uint8_t>>& Held : HeldOf)
 				if (Held.Key == Part) Under.Use = Held.Value;
 		}
+		if (bIsMet)
+		{
+			const auto Met = std::make_shared<Contact>();
+			Met->Light = SkinContact == EOpenClothSkinContact::Light;
+			const auto Add = [&Bones](std::vector<WornMesh>& To, const TArray<FPart>& Parts, const TArray<FPart>& Used, const std::shared_ptr<const DrawnCloth>& At)
+			{
+				WornMesh& Mesh = To.emplace_back();
+				Mesh.Drawn = At;
+				for (const FPart& Part : Parts)
+				{
+					const int32 First = Mesh.Skin.Count();
+					ReadSection(Bones, Part, Mesh.Skin, &Mesh.Normals);
+					if (Used.Contains(Part)) ReadTriangles(Part, Mesh.Triangles, First);
+				}
+			};
+			for (const FPart& Part : BodyParts) Add(Met->Body, { Part }, BodyParts, nullptr);
+			// A garment that is cloth is met as a whole, where it was drawn. What of it this one is not worn over is left out.
+			TArray<FPart> Still = Want.Over;
+			for (const FMade& Lower : Made)
+			{
+				if (Still.RemoveAll([&Lower](const FPart& Part) { return Lower.Parts.Contains(Part); }) > 0) Add(Met->Beneath, Lower.Parts, Want.Over, Lower.Drawn);
+			}
+			for (const FPart& Part : Still) Add(Met->Beneath, { Part }, Still, nullptr);
+			Input.Contact = Met;
+		}
 		FBones::Read(Bones.Refs, Origin, Input.World);
 		Input.Held = Hold::ByRegion(Bones.Set, Input.Skin, Settings.Hold, Settings.Top, Hold::UpOf(Bones.Set, Input.World));
 		std::vector<BoneSolid> Known;
-		for (const auto& [Name, Shape] : Solids)
+		for (const FNamedSolid& Entry : Solids)
 		{
-			const int Bone = Bones.Set.IndexOf(Name);
-			if (Bone >= 0) Known.push_back({ Bone, Shape });
+			const int Bone = Bones.Set.IndexOf(Entry.Bone);
+			if (Bone >= 0) Known.push_back({ Bone, Entry.Solid, Entry.bIsSkin });
 		}
 		Input.Solids = OpenCloth::Body::SolidsOver(Bones.Set, Known, WornUnder);
 		Input.Bones = Bones.Set;
@@ -482,6 +535,7 @@ bool UOpenClothComponent::Rebuild()
 		Cloth->Garment = Garment::Create(std::move(Input));
 		if (!Cloth->Garment) continue;
 		Cloth->Bones = Bones.Refs;
+		Made.Add({ Want.Parts, Cloth->Garment->Drawn });
 		const std::vector<uint8_t> HeldPoints = Cloth->Garment->HeldPoints();
 		for (int32 Index = 0; Index < Want.Parts.Num(); Index++)
 		{

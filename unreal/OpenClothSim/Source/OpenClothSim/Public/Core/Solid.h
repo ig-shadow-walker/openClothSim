@@ -110,5 +110,7 @@ struct BoneSolid
 {
     int Bone = 0;
     OpenCloth::Solid Solid;
+    // Whether it was made from the body's skin, which cloth then meets itself (`Surface`).
+    bool Skin = false;
 };
 }

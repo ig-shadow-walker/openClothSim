@@ -6,7 +6,7 @@
  */
 import { writeFileSync } from 'node:fs'
 import { createCharacter, pose, type Character } from '../threejs/demo/character.ts'
-import { FRAMES, HANDLES, MOTIONS_TIMED, RATE } from '../threejs/demo/benchmark-scene.ts'
+import { FRAMES, MOTIONS_TIMED, RATE, ROUNDS, SKINS } from '../threejs/demo/benchmark-scene.ts'
 
 const chunks: Buffer[] = []
 const list = (bytes: Uint8Array, count: number) => chunks.push(Buffer.from(Int32Array.of(count).buffer), Buffer.from(bytes))
@@ -29,7 +29,7 @@ mesh(character.body)
 mesh(character.dress)
 
 ints([MOTIONS_TIMED.length, FRAMES, RATE])
-ints(HANDLES)
+ints(ROUNDS.flatMap(({ handles, skin }) => [handles, SKINS.indexOf(skin)]))
 const poses: number[] = []
 for (const motion of MOTIONS_TIMED)
   for (let frame = 0; frame <= FRAMES; frame += 1) {

@@ -1,6 +1,7 @@
 import { BufferAttribute, BufferGeometry, DynamicDrawUsage, Matrix4, Mesh, type Bone, type Object3D, type SkinnedMesh } from 'three'
 import { bodySolids, solidsOver, type Skin } from './core/body.ts'
 import { BoneSet, isTrunk } from './core/bones.ts'
+import type { WornMesh } from './core/contact.ts'
 import { Garment, unitOf, type Fabric } from './core/garment.ts'
 import { bindUp, heldByRegion, type HoldRegion } from './core/hold.ts'
 import { multiply } from './core/matrix.ts'
@@ -46,10 +47,19 @@ export type ClothOptions = {
   gravity?: number
   /** Whether hands stay outside the cloth. True when left out. */
   hands?: boolean
+  /** How the cloth meets the body's real skin, besides its solids. `full` when left out. */
+  skin?: SkinContact
   /** How far apart the simulated handles are, in metres (0.036), and how many a mesh has at most (640). */
   spacing?: number
   maxHandles?: number
 }
+
+/**
+ * `full`: cloth stays off the skin as it is bent now, and under what lies over it (a belt, a cape), and what is
+ * drawn is looked at once more against both. `light`: the same with fewer points, for phones. `off`: only the
+ * solids: the fastest, and skin can show where a joint bends out of its solid.
+ */
+export type SkinContact = 'full' | 'light' | 'off'
 
 export type ClothMesh = {
   /** The garment's own mesh, hidden while its cloth runs. */
@@ -86,8 +96,8 @@ function meshesOf(root: Object3D, ref: MeshRef): SkinnedMesh[] {
   return found
 }
 
-/** Adds a mesh's bones to `bones` and reads its points into their bind space. */
-function skinOf(bones: BoneSet, mesh: SkinnedMesh, wantNormals = false): Skin & { normals: Float32Array | null } {
+/** Adds a mesh's bones to `bones` and reads its points into their bind space, and its normals if it has any. */
+function skinOf(bones: BoneSet, mesh: SkinnedMesh): Skin & { normals: Float32Array | null } {
   const { skeleton, geometry } = mesh
   const inverses = new Float64Array(skeleton.bones.length * 16)
   skeleton.boneInverses.forEach((inverse, b) => inverses.set(inverse.elements, b * 16))
@@ -98,8 +108,7 @@ function skinOf(bones: BoneSet, mesh: SkinnedMesh, wantNormals = false): Skin & 
   const position = geometry.getAttribute('position')
   const index = geometry.getAttribute('skinIndex')
   const weight = geometry.getAttribute('skinWeight')
-  if (wantNormals && !geometry.getAttribute('normal')) geometry.computeVertexNormals()
-  const normal = wantNormals ? geometry.getAttribute('normal') : null
+  const normal = geometry.getAttribute('normal') ?? null
   const total = position.count
   const points = new Float32Array(total * 3)
   const normals = normal ? new Float32Array(total * 3) : null
@@ -166,7 +175,7 @@ function join(skins: ReadonlyArray<Skin>): Skin {
 
 /** Makes the garments of a character move as cloth. The character may be in any pose; its bind pose is what the cloth is made in. */
 export function createCloth(options: ClothOptions): Cloth {
-  const { root, metre = 1 } = options
+  const { root, metre = 1, skin: contact = 'full' } = options
   root.updateWorldMatrix(true, true)
   const wanted = options.garments.map((garment) => ({ garment, meshes: meshesOf(root, garment.mesh) }))
   const over = new Map(options.garments.map((garment) => [garment, (garment.over ?? []).flatMap((ref) => meshesOf(root, ref))]))
@@ -182,14 +191,14 @@ export function createCloth(options: ClothOptions): Cloth {
       })()
 
   /* THE BODY'S SOLIDS, in their own bones' space: the same whatever space a garment was bound in. */
-  const solids: Array<{ bone: Object3D; solid: BoneSolid['solid'] }> = []
+  const solids: Array<Omit<BoneSolid, 'bone'> & { bone: Object3D }> = []
   if (body.length > 0) {
     const bones = new BoneSet()
     const skin = join(body.map((mesh) => skinOf(bones, mesh)))
     const objects = objectsOf(bones, body)
     linkParents(bones, objects)
     const world = readWorld(objects, new Float32Array(objects.length * 16))
-    for (const { bone, solid } of bodySolids(bones, skin, metre / unitOf(bones, skin, world), upOf(bones, world))) solids.push({ bone: objects[bone], solid })
+    for (const entry of bodySolids(bones, skin, metre / unitOf(bones, skin, world), upOf(bones, world))) solids.push({ ...entry, bone: objects[entry.bone] })
   }
   for (const collider of options.colliders ?? []) {
     const bone = root.getObjectByName(collider.bone)
@@ -197,20 +206,28 @@ export function createCloth(options: ClothOptions): Cloth {
     solids.push({ bone, solid: 'points' in collider ? solidFromPoints(collider.points) : solidFromCapsule(collider.start, collider.end, collider.radius) })
   }
 
-  /* THE GARMENTS, those worn underneath first: one over another is kept off what the lower one holds. */
+  /* THE GARMENTS, those worn underneath first: one over another meets the lower one where it was just drawn. */
   const made = new Map<SkinnedMesh, Garment | null>()
   const running: Array<ClothMesh & { objects: Object3D[]; world: Float32Array }> = []
-  const isUnder = new Set([...over.values()].flat())
-  const order = [...wanted].sort((a, b) => Number(b.meshes.some((mesh) => isUnder.has(mesh))) - Number(a.meshes.some((mesh) => isUnder.has(mesh))))
+  const layerOf = (entry: (typeof wanted)[number], past: ReadonlyArray<unknown> = []): number =>
+    past.includes(entry)
+      ? 0
+      : wanted.reduce((most, other) => (other.meshes.some((mesh) => over.get(entry.garment)!.includes(mesh)) ? Math.max(most, layerOf(other, [...past, entry]) + 1) : most), 0)
+  const order = wanted.map((entry) => ({ ...entry, layer: layerOf(entry) })).sort((a, b) => a.layer - b.layer)
   for (const { garment, meshes } of order) {
     meshes.forEach((source, part) => {
       const { geometry } = source
       const bones = new BoneSet()
-      const skin = skinOf(bones, source, true)
+      if (!geometry.getAttribute('normal')) geometry.computeVertexNormals()
+      const skin = skinOf(bones, source)
       const beneath = over.get(garment)!
       const others = [...body, ...beneath]
       // The body's bones too: a skirt is often skinned to the hips alone, and the legs still push it.
-      const worn = others.map((mesh) => skinOf(bones, mesh)).slice(body.length)
+      const met = others.map((mesh): WornMesh => {
+        const { normals, ...points } = skinOf(bones, mesh)
+        return { skin: points, normals, index: mesh.geometry.index?.array ?? null, drawn: made.get(mesh)?.drawn ?? null }
+      })
+      const worn = met.slice(body.length)
       const objects = objectsOf(bones, [source, ...others])
       linkParents(bones, objects)
       const world = readWorld(objects, new Float32Array(objects.length * 16))
@@ -220,7 +237,7 @@ export function createCloth(options: ClothOptions): Cloth {
       const painted = geometry.getAttribute(FREEDOM_ATTRIBUTE)
       const freedom = painted ? Float32Array.from({ length: painted.count }, (_, i) => Math.min(1, Math.max(0, painted.getX(i)))) : null
 
-      const known = solids.flatMap(({ bone, solid }) => (bones.indexOf(bone) >= 0 ? [{ bone: bones.indexOf(bone), solid }] : []))
+      const known = solids.flatMap((entry): BoneSolid[] => (bones.indexOf(entry.bone) >= 0 ? [{ ...entry, bone: bones.indexOf(entry.bone) }] : []))
       const cloth = Garment.create({
         bones,
         world,
@@ -228,13 +245,15 @@ export function createCloth(options: ClothOptions): Cloth {
         normals: skin.normals,
         held,
         freedom,
-        solids: solidsOver(bones, known, worn.map((under, k) => ({ skin: under, use: made.get(beneath[k])?.heldPoints() ?? null }))),
+        solids: solidsOver(bones, known, worn.map((under, k) => ({ skin: under.skin, use: made.get(beneath[k])?.heldPoints() ?? null }))),
         fabric: garment.fabric,
         metre,
         g: options.gravity,
         spacing: options.spacing,
         most: options.maxHandles,
         hands: options.hands,
+        index: geometry.index?.array ?? null,
+        contact: contact === 'off' ? null : { body: met.slice(0, body.length), beneath: worn, light: contact === 'light' },
       })
       made.set(source, cloth)
       if (!cloth) return

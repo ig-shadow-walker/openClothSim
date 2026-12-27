@@ -23,6 +23,7 @@ namespace
 struct FPerson
 {
 	static constexpr int32 Around = 24;
+	static constexpr float BeltRadius = 20;
 
 	UWorld* World = nullptr;
 	AActor* Actor = nullptr;
@@ -52,7 +53,7 @@ struct FPerson
 				Attributes.GetVertexPositions()[Vertex] = FVector3f(Axis.X, Axis.Y, FMath::Lerp(Top, Bottom, Down)) + Out * Radius;
 				Attributes.GetVertexSkinWeights().Set(Vertex, { UE::AnimationCore::FBoneWeight(Bone, 1.0f) });
 				const FVertexInstanceID Instance = Description.CreateVertexInstance(Vertex);
-				Attributes.GetVertexInstanceNormals()[Instance] = Out;
+				Attributes.GetVertexInstanceNormals()[Instance] = (Out + FVector3f::UpVector * (BottomRadius - TopRadius) / (Top - Bottom)).GetSafeNormal();
 				Attributes.GetVertexInstanceUVs().Set(Instance, 0, FVector2f(Side / (float)Around, Down));
 				Made.Add(Instance);
 			}
@@ -68,7 +69,8 @@ struct FPerson
 		}
 	}
 
-	explicit FPerson(const FTransform& Place = FTransform::Identity)
+	/** Belt: whether it wears one, a ring of 20 cm across its waist, a little outside the skirt. Coat: and a coat over the skirt. */
+	explicit FPerson(const FTransform& Place = FTransform::Identity, bool bBelt = false, bool bCoat = false)
 	{
 		World = UWorld::CreateWorld(EWorldType::Game, false);
 		FWorldContext& Context = GEngine->CreateNewWorldContext(EWorldType::Game);
@@ -93,9 +95,14 @@ struct FPerson
 		Tube(TEXT("Body"), FVector2f(9, 0), 95, 52, 8, 5.5f, 12, 4);
 		Tube(TEXT("Body"), FVector2f(9, 0), 52, 8, 5.5f, 4, 12, 5);
 		Tube(TEXT("Skirt"), FVector2f(0, 0), 110, 45, 16.5f, 30, 26, 0);
+		if (bBelt) Tube(TEXT("Belt"), FVector2f(0, 0), 103, 97, BeltRadius, BeltRadius, 5, 0);
+		if (bCoat) Tube(TEXT("Coat"), FVector2f(0, 0), 112, 50, 18, 31, 26, 0);
 
 		USkeletalMesh* Asset = NewObject<USkeletalMesh>();
-		const FSkeletalMaterial Materials[] = { FSkeletalMaterial(nullptr, FName(TEXT("Body")), FName(TEXT("Body"))), FSkeletalMaterial(nullptr, FName(TEXT("Skirt")), FName(TEXT("Skirt"))) };
+		TArray<FSkeletalMaterial> Materials;
+		for (const TCHAR* Slot : { TEXT("Body"), TEXT("Skirt") }) Materials.Add(FSkeletalMaterial(nullptr, FName(Slot), FName(Slot)));
+		if (bBelt) Materials.Add(FSkeletalMaterial(nullptr, FName(TEXT("Belt")), FName(TEXT("Belt"))));
+		if (bCoat) Materials.Add(FSkeletalMaterial(nullptr, FName(TEXT("Coat")), FName(TEXT("Coat"))));
 		FStaticToSkeletalMeshConverter::FInitializationParams Params;
 		Params.Materials = Materials;
 		const FMeshDescription* Descriptions[] = { &Description };
@@ -130,6 +137,20 @@ struct FPerson
 		for (UProceduralMeshComponent* Drawn : Cloth->GetDrawnMeshes())
 			for (const FProcMeshVertex& Vertex : Drawn->GetProcMeshSection(0)->ProcVertexBuffer) To.Add(Vertex.Position);
 		return To;
+	}
+
+	/** How far the furthest drawn point is outside a garment worn over it, by the plane at that one's nearest point. Below its hem (its last ring) nothing covers it. */
+	static double Outside(UProceduralMeshComponent* Inner, UProceduralMeshComponent* Outer)
+	{
+		double Worst = 0;
+		for (const FProcMeshVertex& Vertex : Inner->GetProcMeshSection(0)->ProcVertexBuffer)
+		{
+			const FProcMeshVertex* Nearest = nullptr;
+			for (const FProcMeshVertex& Other : Outer->GetProcMeshSection(0)->ProcVertexBuffer)
+				if (!Nearest || FVector::DistSquared(Other.Position, Vertex.Position) < FVector::DistSquared(Nearest->Position, Vertex.Position)) Nearest = &Other;
+			if (Nearest && Nearest->UV0.Y < 0.99 && FVector::Dist(Nearest->Position, Vertex.Position) < 5) Worst = FMath::Max(Worst, FVector::DotProduct(Vertex.Position - Nearest->Position, Nearest->Normal));
+		}
+		return Worst;
 	}
 
 	/** How deep the deepest drawn point is inside a leg's tube, in centimetres. */
@@ -209,6 +230,55 @@ bool FOpenClothKnee::RunTest(const FString&)
 	AddInfo(FString::Printf(TEXT("deepest %.2f, front %.1f"), Worst, Front));
 	TestTrue(TEXT("The leg does not go through"), Worst < 3);
 	TestTrue(TEXT("The skirt is lifted by the knee"), Front > 42);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FOpenClothBelt, "OpenClothSim.StaysUnderABelt", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FOpenClothBelt::RunTest(const FString&)
+{
+	for (const EOpenClothSkinContact Contact : { EOpenClothSkinContact::Full, EOpenClothSkinContact::Light, EOpenClothSkinContact::Off })
+	{
+		FPerson Person(FTransform::Identity, true);
+		Person.Cloth->SkinContact = Contact;
+		if (!TestTrue(TEXT("The skirt runs"), Person.Cloth->Rebuild())) return false;
+		double Through = 0;
+		for (int32 Frame = 0; Frame < 120; Frame++)
+		{
+			const double Sway = FMath::Sin(Frame * 0.2) * 15;
+			Person.Actor->SetActorLocation(FVector(Sway, 0, 0));
+			Person.Bend(TEXT("thigh_l"), FMath::Sin(FMath::Min(1.0, Frame / 40.0) * UE_HALF_PI) * 50);
+			Person.Cloth->StepCloth(1 / 60.0f);
+			for (const FVector& Point : Person.Points())
+				if (FMath::Abs(Point.Z - 100) < 3) Through = FMath::Max(Through, FVector2D(Point.X, Point.Y).Size() - FPerson::BeltRadius);
+		}
+		AddInfo(FString::Printf(TEXT("contact %d: %.2f cm through the belt"), (int32)Contact, Through));
+		if (Contact == EOpenClothSkinContact::Off) TestTrue(TEXT("Without it, the skirt swings through the belt"), Through > 1.5);
+		else TestTrue(TEXT("The skirt stays under the belt"), Through < 0.2);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FOpenClothLayers, "OpenClothSim.AGarmentOverAnotherStaysOutsideIt", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FOpenClothLayers::RunTest(const FString&)
+{
+	FPerson Person(FTransform::Identity, false, true);
+	// Listed first, and still made after what it is worn over.
+	FOpenClothGarment Coat;
+	Coat.Mesh.MaterialSlots = { TEXT("Coat") };
+	Coat.Over.AddDefaulted_GetRef().MaterialSlots = { TEXT("Skirt") };
+	Person.Cloth->Garments.Insert(Coat, 0);
+	if (!TestTrue(TEXT("They run"), Person.Cloth->Rebuild())) return false;
+	const TArray<UProceduralMeshComponent*> Drawn = Person.Cloth->GetDrawnMeshes();
+	if (!TestEqual(TEXT("Both are cloth"), Drawn.Num(), 2)) return false;
+	double Worst = 0;
+	for (int32 Frame = 0; Frame < 120; Frame++)
+	{
+		Person.Bend(TEXT("thigh_l"), FMath::Sin(FMath::Min(1.0, Frame / 40.0) * UE_HALF_PI) * 60);
+		Person.Cloth->StepCloth(1 / 60.0f);
+		if (Frame % 4 == 0) Worst = FMath::Max(Worst, FPerson::Outside(Drawn[0], Drawn[1]));
+	}
+	AddInfo(FString::Printf(TEXT("%.2f cm of the skirt outside the coat"), Worst));
+	TestTrue(TEXT("The skirt stays inside the coat"), Worst < 0.3);
 	return true;
 }
 

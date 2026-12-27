@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClothRig.h"
+#include "Surface.h"
 
 namespace OpenCloth
 {
@@ -18,9 +19,8 @@ public:
     // A triangle is near a point within this many spacings of its edge.
     static constexpr double NearWithin = 0.75;
 
-    // The drawn points and normals, written by `Update`.
-    std::vector<float> Position;
-    std::vector<float> Normal;
+    // The drawn points and normals in the scene, written by `Update`.
+    std::shared_ptr<DrawnCloth> Scene = std::make_shared<DrawnCloth>();
 
 private:
     const ClothRig& _rig;
@@ -126,8 +126,8 @@ private:
         _sides.assign(_triCount * 6, 0);
         _lift.assign(_triCount * 3, 0);
         _turn.assign(_triCount * 9, 0);
-        Position.assign(total * 3, 0);
-        if (!normals.empty()) Normal.assign(total * 3, 0);
+        Scene->At.assign(total * 3, 0);
+        if (!normals.empty()) Scene->Normal.assign(total * 3, 0);
     }
 
 public:
@@ -173,9 +173,8 @@ public:
 
 private:
 public:
-    // Writes every point. `at`: each handle now. `handles`: each handle's rest-to-scene
-    // matrix. `e`: the matrix from the scene to the space to draw in.
-    void Update(const std::vector<float>& at, const std::vector<float>& handles, const std::vector<double>& e)
+    // Writes every point of `Scene`. `at`: each handle now. `handles`: each handle's rest-to-scene matrix.
+    void Update(const std::vector<float>& at, const std::vector<float>& handles)
     {
         auto* frame = _frame;
         for (auto t = 0; t < _triCount; t++)
@@ -197,7 +196,7 @@ public:
             _lift[t * 3] = frame[6] * frame[9];
             _lift[t * 3 + 1] = frame[7] * frame[9];
             _lift[t * 3 + 2] = frame[8] * frame[9];
-            if (Normal.empty()) continue;
+            if (Scene->Normal.empty()) continue;
             auto q = t * 9;
             for (auto row = 0; row < 3; row++)
             for (auto col = 0; col < 3; col++)
@@ -239,25 +238,42 @@ public:
                     x += w * (_corner[t * 3] + u * _sides[t * 6] + v * _sides[t * 6 + 3] + off * _lift[t * 3]);
                     y += w * (_corner[t * 3 + 1] + u * _sides[t * 6 + 1] + v * _sides[t * 6 + 4] + off * _lift[t * 3 + 1]);
                     z += w * (_corner[t * 3 + 2] + u * _sides[t * 6 + 2] + v * _sides[t * 6 + 5] + off * _lift[t * 3 + 2]);
-                    if (Normal.empty()) continue;
+                    if (Scene->Normal.empty()) continue;
                     auto q = t * 9;
                     nx += w * (_turn[q] * rx + _turn[q + 3] * ry + _turn[q + 6] * rz);
                     ny += w * (_turn[q + 1] * rx + _turn[q + 4] * ry + _turn[q + 7] * rz);
                     nz += w * (_turn[q + 2] * rx + _turn[q + 5] * ry + _turn[q + 8] * rz);
                 }
             }
-            Position[i * 3] = (float)(e[0] * x + e[4] * y + e[8] * z + e[12]);
-            Position[i * 3 + 1] = (float)(e[1] * x + e[5] * y + e[9] * z + e[13]);
-            Position[i * 3 + 2] = (float)(e[2] * x + e[6] * y + e[10] * z + e[14]);
-            if (Normal.empty()) continue;
+            Scene->At[i * 3] = (float)x;
+            Scene->At[i * 3 + 1] = (float)y;
+            Scene->At[i * 3 + 2] = (float)z;
+            if (Scene->Normal.empty()) continue;
+            Scene->Normal[i * 3] = (float)nx;
+            Scene->Normal[i * 3 + 1] = (float)ny;
+            Scene->Normal[i * 3 + 2] = (float)nz;
+        }
+    }
+
+    // Points and normals taken from the scene into another space: `e` is the matrix there.
+    static void CarryInto(const std::vector<double>& e, const DrawnCloth& scene, std::vector<float>& position, std::vector<float>& normal)
+    {
+        for (auto i = 0; i < Size(position); i += 3)
+        {
+            double x = scene.At[i], y = scene.At[i + 1], z = scene.At[i + 2];
+            position[i] = (float)(e[0] * x + e[4] * y + e[8] * z + e[12]);
+            position[i + 1] = (float)(e[1] * x + e[5] * y + e[9] * z + e[13]);
+            position[i + 2] = (float)(e[2] * x + e[6] * y + e[10] * z + e[14]);
+            if (normal.empty()) continue;
+            double nx = scene.Normal[i], ny = scene.Normal[i + 1], nz = scene.Normal[i + 2];
             auto ox = e[0] * nx + e[4] * ny + e[8] * nz;
             auto oy = e[1] * nx + e[5] * ny + e[9] * nz;
             auto oz = e[2] * nx + e[6] * ny + e[10] * nz;
             auto size = Sqrt(ox * ox + oy * oy + oz * oz);
             if (size == 0) size = 1;
-            Normal[i * 3] = (float)(ox / size);
-            Normal[i * 3 + 1] = (float)(oy / size);
-            Normal[i * 3 + 2] = (float)(oz / size);
+            normal[i] = (float)(ox / size);
+            normal[i + 1] = (float)(oy / size);
+            normal[i + 2] = (float)(oz / size);
         }
     }
 

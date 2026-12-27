@@ -26,11 +26,18 @@ export type SmoothDraw = {
   position: Float32Array
   normal: Float32Array | null
 
+  /** The same in the scene, before they are taken to the space to draw in. */
+  scene: Float32Array
+  sceneNormal: Float32Array | null
+
   /** How many points are tied to triangles. */
   tied: number
 
-  /** Writes every point. `at`: each handle now. `handles`: each handle's rest-to-scene matrix. `into`: scene to the space to draw in. */
-  update: (at: ArrayLike<number>, handles: ArrayLike<number>, into: Numbers) => void
+  /**
+   * Writes every point. `at`: each handle now. `handles`: each handle's rest-to-scene matrix. `into`: scene to
+   * the space to draw in. `settle`: given every point in the scene first, to move the ones it must (`cover.ts`).
+   */
+  update: (at: ArrayLike<number>, handles: ArrayLike<number>, into: Numbers, settle?: ((scene: Float32Array) => void) | null) => void
 }
 
 /** Triangles of the net: three handles each joined to the other two, well shaped. */
@@ -152,8 +159,10 @@ export function createSmoothDraw(rig: ClothRig, points: Float32Array, normals: F
   const turn = new Float64Array(triCount * 9)
   const position = new Float32Array(total * 3)
   const normal = normals ? new Float32Array(total * 3) : null
+  const scene = new Float32Array(total * 3)
+  const sceneNormal = normals ? new Float32Array(total * 3) : null
 
-  const update: SmoothDraw['update'] = (at, handleMatrices, into) => {
+  const update: SmoothDraw['update'] = (at, handleMatrices, into, settle) => {
     const px = (n: number) => at[n * 3]
     const py = (n: number) => at[n * 3 + 1]
     const pz = (n: number) => at[n * 3 + 2]
@@ -193,7 +202,6 @@ export function createSmoothDraw(rig: ClothRig, points: Float32Array, normals: F
         }
       }
     }
-    const e = into
     for (let i = 0; i < total; i += 1) {
       let x = 0
       let y = 0
@@ -244,22 +252,43 @@ export function createSmoothDraw(rig: ClothRig, points: Float32Array, normals: F
           }
         }
       }
-      position[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12]
-      position[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]
-      position[i * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14]
-      if (normal) {
-        const ox = e[0] * nx + e[4] * ny + e[8] * nz
-        const oy = e[1] * nx + e[5] * ny + e[9] * nz
-        const oz = e[2] * nx + e[6] * ny + e[10] * nz
-        const size = Math.sqrt(ox * ox + oy * oy + oz * oz) || 1
-        normal[i * 3] = ox / size
-        normal[i * 3 + 1] = oy / size
-        normal[i * 3 + 2] = oz / size
+      scene[i * 3] = x
+      scene[i * 3 + 1] = y
+      scene[i * 3 + 2] = z
+      if (sceneNormal) {
+        sceneNormal[i * 3] = nx
+        sceneNormal[i * 3 + 1] = ny
+        sceneNormal[i * 3 + 2] = nz
       }
     }
+    settle?.(scene)
+    carryInto(into, scene, sceneNormal, position, normal)
   }
 
-  return { position, normal, tied, update }
+  return { position, normal, scene, sceneNormal, tied, update }
+}
+
+/** Points and normals taken from the scene into another space. */
+export function carryInto(e: Numbers, scene: Float32Array, sceneNormal: Float32Array | null, position: Float32Array, normal: Float32Array | null): void {
+  for (let i = 0; i < scene.length; i += 3) {
+    const x = scene[i]
+    const y = scene[i + 1]
+    const z = scene[i + 2]
+    position[i] = e[0] * x + e[4] * y + e[8] * z + e[12]
+    position[i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]
+    position[i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14]
+    if (!normal || !sceneNormal) continue
+    const nx = sceneNormal[i]
+    const ny = sceneNormal[i + 1]
+    const nz = sceneNormal[i + 2]
+    const ox = e[0] * nx + e[4] * ny + e[8] * nz
+    const oy = e[1] * nx + e[5] * ny + e[9] * nz
+    const oz = e[2] * nx + e[6] * ny + e[10] * nz
+    const size = Math.sqrt(ox * ox + oy * oy + oz * oz) || 1
+    normal[i] = ox / size
+    normal[i + 1] = oy / size
+    normal[i + 2] = oz / size
+  }
 }
 
 /** A triangle's frame (first side, across, normal: three columns), and as a tenth number its size, the root of twice its area. */

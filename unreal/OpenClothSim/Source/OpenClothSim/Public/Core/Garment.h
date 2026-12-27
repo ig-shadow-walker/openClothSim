@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ClothSolver.h"
+#include "Contact.h"
+#include "Cover.h"
 #include "SmoothDraw.h"
 
 namespace OpenCloth
@@ -45,6 +47,10 @@ struct GarmentInput
     int Most = 640;
     // Whether hands stay outside the cloth.
     bool Hands = true;
+    // The garment's triangles, three point numbers each; empty when every three points are one.
+    std::vector<int> Triangles;
+    // The skin the cloth meets, besides the solids. Null for the solids alone.
+    std::shared_ptr<const OpenCloth::Contact> Contact;
 };
 
 // ONE GARMENT'S CLOTH, whole: its handles, its solver and its drawing. Knows nothing of any engine. Each frame, give it the
@@ -62,10 +68,14 @@ public:
     // Each solid's matrix, and each probe, this frame.
     std::vector<float> SolidsNow;
     std::vector<float> ProbesNow;
+    // The skin its handles are tied to: what lies over it first, what it lies on last. Empty without contact.
+    std::vector<std::shared_ptr<SurfaceTies>> Ties;
+    // Where it was last drawn, in the scene: what a garment worn over it meets.
+    std::shared_ptr<DrawnCloth> Drawn;
 
     // The drawn points and normals, written by `Draw`.
-    const std::vector<float>& Position() const { return _smooth ? _smooth->Position : _ownPosition; }
-    const std::vector<float>& Normal() const { return _smooth ? _smooth->Normal : _ownNormal; }
+    const std::vector<float>& Position() const { return _position; }
+    const std::vector<float>& Normal() const { return _normal; }
 
     // Null when nothing of the garment is free to move: leave it a skinned mesh.
     static std::unique_ptr<Garment> Create(GarmentInput input)
@@ -86,6 +96,8 @@ public:
     void Step(double dt, const std::vector<float>& world, double ground = -Infinity)
     {
         Carry(world);
+        for (const auto& ties : Ties) ties->Surface->Pose(_skinMatrix, false);
+        _waited += dt;
         Solver->Advance(dt, _base, SolidsNow, ground, Arms ? &ProbesNow : nullptr);
     }
 
@@ -93,6 +105,8 @@ public:
     void Reset(const std::vector<float>& world, double ground = -Infinity)
     {
         Carry(world);
+        for (const auto& ties : Ties) ties->Surface->Pose(_skinMatrix, true);
+        if (_cover) _cover->Forget();
         Solver->Reset(_base, SolidsNow, ground, Arms ? &ProbesNow : nullptr);
     }
 
@@ -123,10 +137,15 @@ private:
     Skin _skin;
     std::vector<float> _normals;
     std::unique_ptr<SmoothDraw> _smooth;
+    std::unique_ptr<Cover> _cover;
+    // Seconds stepped since it was last drawn.
+    double _waited = 0;
     double _metre;
     double _unit;
     std::vector<int> _used;
-    std::vector<float> _skinMatrix, _boneTurn, _base, _carried, _handles, _all, _ownPosition, _ownNormal;
+    // The bones that only the skin it meets is moved by.
+    std::vector<int> _worn;
+    std::vector<float> _skinMatrix, _boneTurn, _base, _carried, _handles, _position, _normal;
 
     Garment(GarmentInput input, ClothRig rig, double unit)
         : Rig(std::move(rig)), _bones(std::move(input.Bones)), _skin(std::move(input.Skin)), _normals(std::move(input.Normals)), _metre(input.Metre), _unit(unit)
@@ -142,19 +161,30 @@ private:
         }
 
         std::unique_ptr<ClothUnderArms> underArms;
-        if (input.Hands) Arms = ClothArms::Find(_bones, _metre / unit);
-        if (Arms)
+        auto arms = ClothArms::Find(_bones, _metre / unit);
+        if (arms && input.Hands)
         {
-            auto under = Arms->Under(Rig, _bones);
-            if (under.empty()) Arms.reset();
-            else
+            auto under = arms->Under(Rig, _bones);
+            if (!under.empty())
             {
                 underArms = std::make_unique<ClothUnderArms>();
                 underArms->Under = std::move(under);
-                underArms->Count = Arms->Count;
-                for (const auto& entry : Solids) underArms->Solids.push_back(Arms->IsLowerArm(entry.Bone) ? 1 : 0);
+                underArms->Count = arms->Count;
+                for (const auto& entry : Solids) underArms->Solids.push_back(arms->IsLowerArm(entry.Bone) ? 1 : 0);
             }
         }
+        std::unique_ptr<ClothSurfaces> surfaces;
+        if (input.Contact)
+        {
+            Ties = input.Contact->Tie(Rig, _bones, { _skin, _normals, input.Triangles, nullptr }, arms.get(), underArms != nullptr, _metre / unit);
+            if (!Ties.empty())
+            {
+                surfaces = std::make_unique<ClothSurfaces>();
+                surfaces->Ties = Ties;
+                for (const auto& entry : Solids) surfaces->Solids.push_back(entry.Skin ? 1 : 0);
+            }
+        }
+        if (underArms) Arms = std::move(arms);
         ProbesNow.assign(Arms ? Arms->Count * ClothArms::Probe : 0, 0);
         std::vector<Solid> shapes;
         for (const auto& entry : Solids) shapes.push_back(entry.Solid);
@@ -167,7 +197,7 @@ private:
         feel.Gravity = input.Fabric.Gravity;
         feel.G = input.G;
         feel.MaxDistance = input.Fabric.MaxDistance * _metre;
-        Solver = std::make_unique<ClothSolver>(Rig, feel, std::move(shapes), unit, Hold::HandleFreedom(Rig.Count, Rig.Own, input.Freedom), std::move(underArms));
+        Solver = std::make_unique<ClothSolver>(Rig, feel, std::move(shapes), unit, Hold::HandleFreedom(Rig.Count, Rig.Own, input.Freedom), std::move(underArms), std::move(surfaces));
         std::vector<float> places(Rig.Count * 3);
         for (auto c = 0; c < Size(Solids); c++)
         {
@@ -178,6 +208,10 @@ private:
         std::unordered_set<int> isUsed;
         for (auto k = 0; k < Size(Rig.Shares); k++)
             if (Rig.Shares[k] > 0 && isUsed.insert(Rig.Bones[k]).second) _used.push_back(Rig.Bones[k]);
+        std::unordered_set<int> isWorn;
+        for (const auto& ties : Ties)
+            for (const auto b : ties->Surface->Bones)
+                if (!isUsed.count(b) && isWorn.insert(b).second) _worn.push_back(b);
         _skinMatrix.assign(_bones.Count() * 16, 0);
         _boneTurn.assign(_bones.Count() * 4, 0);
         _base.assign(Rig.Count * 3, 0);
@@ -185,10 +219,16 @@ private:
         _handles.assign(Rig.Count * 16, 0);
         SolidsNow.assign(Solids.size() * 16, 0);
         _smooth = SmoothDraw::Create(Rig, _skin.Points, _normals);
-        if (_smooth) return;
-        _all.assign(Rig.Count * 16, 0);
-        _ownPosition.assign(_skin.Points.size(), 0);
-        _ownNormal.assign(_normals.size(), 0);
+        _position.assign(_skin.Points.size(), 0);
+        _normal.assign(_normals.size(), 0);
+        if (_smooth) Drawn = _smooth->Scene;
+        else
+        {
+            Drawn = std::make_shared<DrawnCloth>();
+            Drawn->At.assign(_skin.Points.size(), 0);
+            Drawn->Normal.assign(_normals.size(), 0);
+        }
+        if (!Ties.empty()) _cover = std::make_unique<Cover>(Rig, _skin.Points, input.Triangles, Ties, _metre / unit, Solver->Pressed, input.Contact->Light ? CoverLimits::Light() : CoverLimits::Full());
     }
 
 private:
@@ -206,6 +246,7 @@ private:
             auto scale = Matrix::RotationOf(e, b * 16, turns, b * 4);
             if (u == 0) _unit = scale > 0 ? scale : 1;
         }
+        for (const auto b : _worn) Matrix::Multiply(world, b * 16, _bones.Inverses, b * 16, e, b * 16);
         if (Arms) Arms->Read(world, _metre, _unit, ProbesNow);
         for (auto n = 0; n < rig.Count; n++)
         {
@@ -273,40 +314,32 @@ public:
             to[o + 14] = (float)(at[n * 3 + 2] - (to[o + 2] * rx + to[o + 6] * ry + to[o + 10] * rz));
             to[o + 15] = 1;
         }
-        if (_smooth) _smooth->Update(at, to, into);
-        else DrawByHandles(into);
+        if (_smooth) _smooth->Update(at, to);
+        else DrawByHandles();
+        if (_cover) _cover->Settle(Drawn->At, s, _waited);
+        _waited = 0;
+        SmoothDraw::CarryInto(into, *Drawn, _position, _normal);
     }
 
 private:
     // A garment with no triangle in its net (a strap, a cord): each point follows its handles.
-    void DrawByHandles(const std::vector<double>& into)
+    void DrawByHandles()
     {
         const auto& rig = Rig;
-        auto& normal = _ownNormal;
         const auto& p = _skin.Points;
+        auto& position = Drawn->At;
+        auto& normal = Drawn->Normal;
         std::vector<double> m(16);
-        for (auto n = 0; n < rig.Count; n++)
-        for (auto col = 0; col < 4; col++)
-        for (auto row = 0; row < 3; row++)
-        {
-            auto h = n * 16 + col * 4;
-            _all[h + row] = (float)(into[row] * _handles[h] + into[4 + row] * _handles[h + 1] + into[8 + row] * _handles[h + 2] + (col == 3 ? into[12 + row] : 0));
-        }
         for (auto i = 0; i < Size(p) / 3; i++)
         {
             std::fill(m.begin(), m.end(), 0);
             for (auto k = i * ClothRig::Near; k < i * ClothRig::Near + ClothRig::Near; k++)
-            for (auto c = 0; c < 16; c++) m[c] += (double)rig.Weights[k] * _all[rig.NearHandles[k] * 16 + c];
+            for (auto c = 0; c < 16; c++) m[c] += (double)rig.Weights[k] * _handles[rig.NearHandles[k] * 16 + c];
             for (auto r = 0; r < 3; r++)
             {
-                _ownPosition[i * 3 + r] = (float)(m[r] * p[i * 3] + m[4 + r] * p[i * 3 + 1] + m[8 + r] * p[i * 3 + 2] + m[12 + r]);
+                position[i * 3 + r] = (float)(m[r] * p[i * 3] + m[4 + r] * p[i * 3 + 1] + m[8 + r] * p[i * 3 + 2] + m[12 + r]);
                 if (!normal.empty()) normal[i * 3 + r] = (float)(m[r] * _normals[i * 3] + m[4 + r] * _normals[i * 3 + 1] + m[8 + r] * _normals[i * 3 + 2]);
             }
-            if (normal.empty()) continue;
-            double nx = normal[i * 3], ny = normal[i * 3 + 1], nz = normal[i * 3 + 2];
-            auto size = Sqrt(nx * nx + ny * ny + nz * nz);
-            if (size == 0) size = 1;
-            for (auto r = 0; r < 3; r++) normal[i * 3 + r] = (float)(normal[i * 3 + r] / size);
         }
     }
 };

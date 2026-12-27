@@ -34,6 +34,18 @@ enum class EOpenClothPainted : uint8
 	VertexColorAlpha,
 };
 
+/** How the cloth meets the body's real skin, besides its solids. */
+UENUM(BlueprintType)
+enum class EOpenClothSkinContact : uint8
+{
+	/** Cloth stays off the skin as it is bent now, and under what lies over it (a belt, a cape), and what is drawn is looked at once more against both. */
+	Full,
+	/** The same with fewer points, for phones. */
+	Light,
+	/** Only the solids: the fastest, and skin can show where a joint bends out of its solid. */
+	Off,
+};
+
 /** A skinned mesh component of the actor, or some of its material slots. */
 USTRUCT(BlueprintType)
 struct OPENCLOTHSIM_API FOpenClothMesh
@@ -172,6 +184,10 @@ public:
 	/** Keep hands outside the cloth. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Open Cloth")
 	bool bHands = true;
+
+	/** How the cloth meets the body's real skin, besides its solids. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Open Cloth")
+	EOpenClothSkinContact SkinContact = EOpenClothSkinContact::Full;
 
 	/** How far apart the simulated handles are, in metres. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Open Cloth", meta = (ClampMin = 0.005))

@@ -147,7 +147,7 @@ namespace OpenClothSim.Core
                 var at = weights.Count;
                 while (at > 0 && weights[at - 1] < all[bone].Count) at--;
                 weights.Insert(at, all[bone].Count);
-                made.Insert(at, new BoneSolid(bone, Solid.FromPoints(inBone, Shrink)));
+                made.Insert(at, new BoneSolid(bone, Solid.FromPoints(inBone, Shrink), true));
             }
             if (made.Count > Most) made.RemoveRange(Most, made.Count - Most);
             return made;
@@ -179,7 +179,7 @@ namespace OpenClothSim.Core
                 }
             }
             var to = new List<BoneSolid>();
-            for (var c = 0; c < solids.Count; c++) to.Add(new BoneSolid(solids[c].Bone, more[c].Count > 0 ? solids[c].Solid.With(more[c]) : solids[c].Solid));
+            for (var c = 0; c < solids.Count; c++) to.Add(new BoneSolid(solids[c].Bone, more[c].Count > 0 ? solids[c].Solid.With(more[c]) : solids[c].Solid, solids[c].Skin));
             return to;
         }
 

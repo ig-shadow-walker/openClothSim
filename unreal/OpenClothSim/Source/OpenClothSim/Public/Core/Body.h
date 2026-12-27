@@ -133,7 +133,7 @@ struct Body
             auto at = Size(weights);
             while (at > 0 && weights[at - 1] < Size(all[bone])) at--;
             weights.insert(weights.begin() + at, Size(all[bone]));
-            made.insert(made.begin() + at, { bone, Solid::FromPoints(inBone, Shrink) });
+            made.insert(made.begin() + at, { bone, Solid::FromPoints(inBone, Shrink), true });
         }
         if (Size(made) > Most) made.resize(Most);
         return made;

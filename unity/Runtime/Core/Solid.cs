@@ -99,16 +99,18 @@ namespace OpenClothSim.Core
         }
     }
 
-    /// <summary>A solid and the bone it moves with.</summary>
+    /// <summary>A solid and the bone it moves with. <see cref="Skin"/>: whether it was made from the body's skin, which cloth then meets itself (<see cref="Surface"/>).</summary>
     public struct BoneSolid
     {
         public int Bone;
         public Solid Solid;
+        public bool Skin;
 
-        public BoneSolid(int bone, Solid solid)
+        public BoneSolid(int bone, Solid solid, bool skin = false)
         {
             Bone = bone;
             Solid = solid;
+            Skin = skin;
         }
     }
 }

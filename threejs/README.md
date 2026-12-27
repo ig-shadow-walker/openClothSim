@@ -48,6 +48,7 @@ function frame(delta: number) {
 | `ground` | The ground's height. | none |
 | `gravity` | Metres per second squared. | `9.81` |
 | `hands` | Keep hands outside the cloth. | `true` |
+| `skin` | How the cloth meets the body's real skin: `full`, `light` (fewer points, for phones) or `off` (only the hulls). | `full` |
 | `spacing`, `maxHandles` | How fine the simulation is. | `0.036`, `640` |
 
 ### A garment
@@ -58,8 +59,16 @@ function frame(delta: number) {
 | `hold` | Where it is held: `top`, `collar`, `shoulders`, `chest`, `waist`, `hips`, `arms`, `legs`. | `['top']` |
 | `top` | The share of its height that `top` holds. | `0.12` |
 | `pinned` | More points to hold, by vertex number. | none |
-| `over` | What it is worn over, besides the body. | none |
+| `over` | The garments it is worn over. It stays outside them. | none |
 | `fabric` | `stiffness`, `bending`, `damping`, `friction` (0 to 1), `gravity`, `maxDistance` (metres). | |
+
+**Skin contact on phones.** `light` does the same with fewer points and looks at the drawn garment every second frame:
+
+```ts
+createCloth({ ..., skin: matchMedia('(pointer: coarse)').matches ? 'light' : 'full' })
+```
+
+**What lies over a garment.** A belt, a pouch or a cape that is part of the body's meshes is found by itself, and the garment is kept under it. Only cloth garments go in `over`.
 
 **Painted cloth.** A mesh attribute `_CLOTH_FREEDOM` in a glTF file (`_cloth_freedom` once loaded) sets each point's freedom: 0 is held, 0.5 is pulled back halfway, and exactly 1 means not painted, so `hold` decides.
 

@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, DoubleSide, Mesh, MeshBasicMaterial, Raycaster, Vector3 } from 'three'
+import { BufferAttribute, BufferGeometry, DoubleSide, Mesh, MeshBasicMaterial, Raycaster, SkinnedMesh, Vector3 } from 'three'
 import type { Character } from '../demo/character.ts'
 import type { ClothMesh } from '../src/index.ts'
 
@@ -88,4 +88,89 @@ export function kneeShowing({ bones, body }: Character, { garment, source }: Clo
     if (ray.intersectObject(cloth).length === 0) most = Math.max(most, behind.distance)
   }
   return most
+}
+
+/** Makes a garment of one sheet a shell: the same again so far (metres) inside it, facing the other way, as the lining of a coat. */
+export function addLining({ geometry }: SkinnedMesh, thick = 0.004): void {
+  const { position, normal } = geometry.attributes
+  const { count } = position
+  const inside = Float32Array.from(position.array, (v, i) => v - normal.array[i] * thick)
+  for (const [name, attribute] of Object.entries(geometry.attributes)) {
+    const { array, itemSize } = attribute as BufferAttribute
+    const both = new (array.constructor as Float32ArrayConstructor)(array.length * 2)
+    both.set(array)
+    both.set(attribute === position ? inside : attribute === normal ? array.map((v) => -v) : array, array.length)
+    geometry.setAttribute(name, new BufferAttribute(both, itemSize))
+  }
+  const index = [...geometry.index!.array]
+  geometry.setIndex([...index, ...index.map((_, k) => index[k - (k % 3) + [0, 2, 1][k % 3]] + count)])
+}
+
+/** How much of a garment made by `addLining` has its lining outside it, in per cent. */
+export function liningOut({ garment }: ClothMesh): number {
+  const count = garment.position.length / 6
+  let out = 0
+  for (let i = 0; i < count; i += 1) {
+    let apart = 0
+    for (let k = 0; k < 3; k += 1) apart += (garment.position[i * 3 + k] - garment.position[(count + i) * 3 + k]) * garment.normal![i * 3 + k]
+    if (apart < 0) out += 1
+  }
+  return (100 * out) / count
+}
+
+/** A belt low on the hips, a centimetre over the dress, carried by the hips: made part of the body, it lies over the garment. */
+export function addBelt({ root, dress, body }: Character): SkinnedMesh {
+  const { position } = dress.geometry.attributes
+  const COLS = 48
+  const at: number[] = []
+  const index: number[] = []
+  const heights = [0.93, 0.945, 0.96, 0.975]
+  for (let c = 0; c < COLS; c += 1) {
+    const turn = (c / COLS) * Math.PI * 2
+    let far = 0
+    for (let i = 0; i < position.count; i += 1) {
+      if (Math.abs(position.getY(i) - 0.95) > 0.04) continue
+      const away = Math.abs(Math.atan2(Math.sin(Math.atan2(position.getZ(i), position.getX(i)) - turn), Math.cos(Math.atan2(position.getZ(i), position.getX(i)) - turn)))
+      if (away < 0.12) far = Math.max(far, Math.hypot(position.getX(i), position.getZ(i)))
+    }
+    for (const y of heights) at.push(Math.cos(turn) * (far + 0.01), y, Math.sin(turn) * (far + 0.01))
+  }
+  for (let c = 0; c < COLS; c += 1) {
+    for (let r = 0; r + 1 < heights.length; r += 1) {
+      const a = c * heights.length + r
+      const b = ((c + 1) % COLS) * heights.length + r
+      index.push(a, a + 1, b, b, a + 1, b + 1)
+    }
+  }
+  const geometry = new BufferGeometry()
+  const count = at.length / 3
+  const hips = body.skeleton.bones.findIndex(({ name }) => name === 'Hips')
+  geometry.setAttribute('position', new BufferAttribute(Float32Array.from(at), 3))
+  geometry.setAttribute('skinIndex', new BufferAttribute(Uint16Array.from({ length: count * 4 }, (_, i) => (i % 4 === 0 ? hips : 0)), 4))
+  geometry.setAttribute('skinWeight', new BufferAttribute(Float32Array.from({ length: count * 4 }, (_, i) => (i % 4 === 0 ? 1 : 0)), 4))
+  geometry.setIndex(index)
+  geometry.computeVertexNormals()
+  const belt = new SkinnedMesh(geometry, new MeshBasicMaterial({ side: DoubleSide }))
+  belt.name = 'Belt'
+  root.add(belt)
+  belt.bind(body.skeleton, belt.matrixWorld)
+  return belt
+}
+
+/** How much of the dress at the belt's height has come out through the belt, in per cent. */
+export function throughBelt({ bones, root }: Character, belt: SkinnedMesh, { garment }: ClothMesh): number {
+  const into = bones.get('Hips')!.matrixWorld.clone().invert()
+  const { position } = belt.geometry.attributes
+  const p = new Vector3()
+  let count = 0
+  let through = 0
+  for (let i = 0; i < garment.position.length; i += 3) {
+    p.fromArray(garment.position, i).applyMatrix4(root.matrixWorld).applyMatrix4(into)
+    const y = p.y + 0.98
+    if (y < 0.935 || y > 0.97) continue
+    const c = Math.round(((Math.atan2(p.z, p.x) / (Math.PI * 2) + 1) % 1) * 48) % 48
+    count += 1
+    if (Math.hypot(p.x, p.z) > Math.hypot(position.getX(c * 4), position.getZ(c * 4)) + 0.002) through += 1
+  }
+  return (100 * through) / Math.max(1, count)
 }

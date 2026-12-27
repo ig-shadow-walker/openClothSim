@@ -168,6 +168,13 @@ namespace OpenClothSim.Core
             return arms._core.Count == 0 ? null : arms;
         }
 
+        /// <summary>Puts 1 in <paramref name="to"/> for each limb (as <see cref="BoneSet.Carriers"/> numbers them) that is one of these arms.</summary>
+        public void MarkLimbs(int[] limbOf, byte[] to)
+        {
+            foreach (var arm in _arms)
+                if (limbOf[arm.Upper] > 0) to[limbOf[arm.Upper]] = 1;
+        }
+
         /// <summary>
         /// Fills <see cref="Probe"/> numbers a probe for the pose the bones are in. <paramref name="world"/>: each bone's matrix in
         /// the scene. <paramref name="metre"/>: scene units in a metre; <paramref name="unit"/>: scene units in one of bind space.
